@@ -38,6 +38,7 @@ jobs:
             tests/test_hermes_constants.py \
             tests/gateway/test_agent_cache.py \
             tests/gateway/test_api_server.py \
+            tests/gateway/platforms/api_server/test_skills_endpoint.py \
             tests/gateway/test_api_server_dashboard_runs_native.py \
             tests/gateway/test_api_server_run_prompts.py \
             tests/gateway/test_dashboard_sessions_control.py \
