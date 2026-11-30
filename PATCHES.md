@@ -4,10 +4,25 @@ This file tracks the fork's patch surface against `NousResearch/hermes-agent:mai
 
 ## 1. Sync Automation Architecture
 
-- **3x/day sync (`maiavm-upstream-sync.yml`):** Runs at `06:17`, `14:17`, `22:17` UTC with `git rerere` + `actions/cache` on `.git/rr-cache`, keeping batches small (~40–170 commits) and replaying prior conflict resolutions automatically.
-- **Lag-based watchdog (`maiavm-sync-watchdog.yml`):** Runs 2x/day (`07:49`, `19:49` UTC), measures actual `origin/maiavm..upstream/main` commit lag, alerts on >600 commits behind / failed runs / stale PRs (>48h), and self-heals dropped crons by dispatching `maiavm-upstream-sync.yml`.
+- **3x/day sync (`maiavm-upstream-sync.yml`):** Runs at `06:17`, `14:17`, `22:17` UTC. The merge is **stacked on the open rolling sync PR** instead of restarted from `maiavm`, so a resolution is carried forward instead of replayed from scratch. `git rerere` + `actions/cache` on `.git/rr-cache` still replays identical hunks.
+- **Safe auto-merge (`maiavm-sync-automerge.yml`):** A clean merge that touches no fork-patched file is labelled `sync-safe` and merged once fork CI passes. `sync-review` (touches the patch layer, or a human `sync/upstream-*` branch) stays open.
+- **Conflict preservation:** An unresolved merge is committed with markers to `bot/upstream-sync-conflict`, opened as a draft PR, and recorded on the single `sync-conflict` issue. The next run stacks on the rolling PR, not on `maiavm`.
+- **Lag-based watchdog (`maiavm-sync-watchdog.yml`):** Runs 2x/day (`07:49`, `19:49` UTC), measures actual `origin/maiavm..upstream/main` commit lag, and alerts on >250 commits behind / 2-of-3 failed runs / a sync PR older than 12h / a conflict issue older than 12h. It self-heals dropped crons only when no conflict is open.
 - **Fork CI (`maiavm-fork-verify.yml`):** Fast `uv run pytest` check on fork-owned/modified test suites. Inherited upstream workflows targeting `blacksmith-*` runners are disabled via GitHub API (`disabled_manually`) so they never hang PRs.
-- **Local helper (`scripts/sync-upstream.ps1`):** Standardizes local `rerere`-enabled conflict resolution on `sync/upstream-YYYYMMDD`.
+- **Local helper (`scripts/sync-upstream.ps1`):** Stacks a local `rerere`-enabled resolution on the open rolling PR (or `sync/upstream-YYYYMMDD` when there is none).
+
+### Conflict-prone files (drive the patch-shrinking below)
+
+The same hunks failed every run between 2026-11-28 and 2026-11-30:
+
+| File | Why it conflicts | Direction |
+|---|---|---|
+| `hermes_cli/web_routers/messaging.py` | fork's `extra_env_vars` / plain-value rows vs upstream's plugin-manifest refactor | move the row generators into a fork-owned module; upstream the remaining hook |
+| `hermes_cli/web_server_messaging.py` | fork's `_platform_extra_env_vars` vs upstream's `env_table` threading | same |
+| `agent/command_token_source.py` | fork's profile-pinned LRU vs upstream's suspend-aware clock | upstream the patch (Tier 3) |
+| `tools/mcp_tool_discovery.py` | upstream moved the module to `tools/mcp/discovery.py` | port the helper cap to the new path, adopt the shim |
+| `gateway/platforms/api_server.py` | obsolete `include_editorial` comment | drop the comment (upstream has the same code) |
+| `tests/gateway/test_api_server.py` | fork's autospec class vs upstream's moved test | adopt upstream's `tests/gateway/platforms/api_server/test_skills_endpoint.py` and delete the class |
 
 ## 2. Prioritized Patch-Shrinking Roadmap
 

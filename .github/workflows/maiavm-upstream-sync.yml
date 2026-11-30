@@ -1,17 +1,26 @@
 name: maiavm upstream sync
 
 # Fork-only (see FORK.md): mirror NousResearch/hermes-agent main into the
-# `upstream` branch and propose it to `maiavm` as ONE rolling, reviewed PR.
+# `upstream` branch and keep ONE rolling integration PR against `maiavm`.
 # Never pushes to maiavm itself and never contacts the upstream repo beyond a
 # read-only fetch.
 #
-# Design notes (2026-11-27):
-# - 3x/day cadence (~40-170 commits/batch) keeps sync PRs small and reviewable
-#   and self-heals if GitHub drops an individual fork cron slot.
-# - `git rerere` + actions/cache on `.git/rr-cache` replays prior conflict
-#   resolutions automatically instead of re-failing on the same hunks.
-# - One bot-owned branch, `bot/upstream-sync`, updated in place.
-# - Never clobbers a branch carrying a human commit (checked by author & committer).
+# Design notes (2026-11-30):
+# - The rolling PR is an integration HEAD, not a fresh branch each run. If an
+#   open sync PR exists (bot/upstream-sync or sync/upstream-*), the next upstream
+#   merge is stacked on top of it. A conflict resolved once stays resolved:
+#   the bot no longer restarts from `maiavm` and replays the same hunks.
+# - A branch carrying human work is appended to (never force-pushed), unless it
+#   is labelled `sync-frozen`.
+# - Clean merges that touch no fork-patched file are labelled `sync-safe` and
+#   merged by `maiavm-sync-automerge.yml` after fork CI passes. Merges that do
+#   touch the patch layer stay open for review. Production is tag-gated either
+#   way, so this keeps `maiavm` near upstream without shipping unreviewed.
+# - A blocked merge is committed with its conflict markers to
+#   `bot/upstream-sync-conflict` and opened as a draft PR, so the work is never
+#   discarded and can be resolved in place.
+# - `git rerere` + actions/cache on `.git/rr-cache` still replays identical
+#   hunks. Stacking is what makes that cache useful across runs.
 # - Post-sync step disables any newly imported non-maiavm-* workflows so
 #   inherited upstream workflows on blacksmith-* runners never hang PR checks.
 
@@ -29,6 +38,7 @@ on:
 permissions:
   actions: write
   contents: write
+  issues: write
   pull-requests: write
 
 concurrency:
@@ -49,6 +59,7 @@ jobs:
       MAIAVM_SYNC_ALERT_TELEGRAM_CHAT_ID: ${{ secrets.MAIAVM_SYNC_ALERT_TELEGRAM_CHAT_ID }}
       MAIAVM_SYNC_ALERT_WEBHOOK: ${{ secrets.MAIAVM_SYNC_ALERT_WEBHOOK }}
       SYNC_BRANCH: bot/upstream-sync
+      CONFLICT_BRANCH: bot/upstream-sync-conflict
       REQUESTED_SHA: ${{ github.event.inputs.upstream_sha }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -70,6 +81,8 @@ jobs:
         run: |
           git config rerere.enabled true
           git config rerere.autoupdate true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Fetch upstream (read-only)
         shell: bash
@@ -88,73 +101,195 @@ jobs:
           set -euo pipefail
           git push --force origin refs/remotes/upstream/main:refs/heads/upstream
 
-      - name: Prepare the rolling sync branch
+      - name: Ensure sync labels exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh label create sync-safe --color 0e8a16 \
+            --description "Clean upstream-only rolling sync; merge after fork CI" --force >/dev/null 2>&1 || true
+          gh label create sync-review --color fbca04 \
+            --description "Rolling sync touches fork-patched files; review before merging" --force >/dev/null 2>&1 || true
+          gh label create sync-conflict --color b60205 \
+            --description "Rolling sync blocked on merge conflicts" --force >/dev/null 2>&1 || true
+          gh label create sync-frozen --color ededed \
+            --description "Never advance this sync branch automatically" --force >/dev/null 2>&1 || true
+
+      - name: Select the integration head
         id: prep
         shell: bash
         run: |
           set -euo pipefail
-          fork_sha="$(git rev-parse HEAD)"
+          fork_sha="$(git rev-parse origin/maiavm)"
           echo "FORK_SHA=$fork_sha" >> "$GITHUB_ENV"
           echo "fork_sha=$fork_sha" >> "$GITHUB_OUTPUT"
 
-          if git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
+          # Make the lease on the bot branch meaningful even when no PR selected it.
+          git fetch --quiet origin "refs/heads/$SYNC_BRANCH:refs/remotes/origin/$SYNC_BRANCH" 2>/dev/null || true
+
+          maiavm_behind="$(git rev-list --count "$fork_sha..$UPSTREAM_SHA")"
+          echo "MAIAVM_BEHIND=$maiavm_behind" >> "$GITHUB_ENV"
+          echo "BEHIND=$maiavm_behind" >> "$GITHUB_ENV"
+          echo "behind=$maiavm_behind" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "$UPSTREAM_SHA" "$fork_sha"; then
             echo "state=uptodate" >> "$GITHUB_OUTPUT"
             echo "maiavm already contains $UPSTREAM_SHA"
             exit 0
           fi
 
-          behind="$(git rev-list --count "HEAD..$UPSTREAM_SHA")"
-          base="$(git merge-base HEAD "$UPSTREAM_SHA")"
-          echo "BEHIND=$behind" >> "$GITHUB_ENV"
-          echo "MERGE_BASE=$base" >> "$GITHUB_ENV"
-          echo "behind=$behind" >> "$GITHUB_OUTPUT"
+          # One rolling integration PR at a time. Prefer an open sync PR whose
+          # head still descends from maiavm; a frozen branch is left alone.
+          pr_json="$(gh pr list --repo "$GITHUB_REPOSITORY" --base maiavm --state open \
+            --json number,headRefName,headRefOid,isDraft,labels \
+            --jq '[.[] | select(.headRefName == env.SYNC_BRANCH or (.headRefName | startswith("sync/upstream-")))
+                        | select(([.labels[].name] | index("sync-frozen")) | not)] | first // empty')"
 
-          # Never clobber a human conflict resolution. If the remote branch has
-          # commits whose author or committer is not github-actions[bot], leave it alone.
-          if git fetch --quiet origin "refs/heads/$SYNC_BRANCH:refs/remotes/origin/$SYNC_BRANCH" 2>/dev/null; then
-            bot_email='41898282+github-actions\[bot\]@users\.noreply\.github\.com'
-            human="$(git log --format='%ae%n%ce' "$FORK_SHA..origin/$SYNC_BRANCH" 2>/dev/null \
-              | grep -vE "^($bot_email|noreply@github\.com)$" \
-              | head -1 || true)"
-            if [ -n "$human" ]; then
-              echo "state=human_branch" >> "$GITHUB_OUTPUT"
-              echo "Remote $SYNC_BRANCH carries a human commit ($human); leaving it for manual resolution."
-              exit 0
-            fi
-          fi
+          integration_branch="$SYNC_BRANCH"
+          integration_pr=""
+          integration_sha="$fork_sha"
+          base_sha="$fork_sha"
+          stacked=0
 
-          git switch -c "$SYNC_BRANCH"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          if git merge --no-ff --no-commit "$UPSTREAM_SHA"; then
-            git commit --no-edit -m "Merge upstream/main into maiavm ($(date -u +%Y-%m-%d))"
-            echo "rerere_resolved=0" >> "$GITHUB_OUTPUT"
-            echo "state=clean" >> "$GITHUB_OUTPUT"
-          else
-            # Check if git rerere + autoupdate resolved all conflicted paths
-            unresolved="$(git diff --name-only --diff-filter=U | sort)"
-            if [ -z "$unresolved" ]; then
-              git commit --no-edit -m "Merge upstream/main into maiavm ($(date -u +%Y-%m-%d), rerere)"
-              echo "rerere_resolved=1" >> "$GITHUB_OUTPUT"
-              echo "state=clean" >> "$GITHUB_OUTPUT"
+          if [ -n "$pr_json" ]; then
+            integration_branch="$(jq -r '.headRefName' <<<"$pr_json")"
+            integration_pr="$(jq -r '.number' <<<"$pr_json")"
+            candidate="$(jq -r '.headRefOid' <<<"$pr_json")"
+            if ! git fetch --quiet origin "refs/heads/$integration_branch:refs/remotes/origin/$integration_branch" 2>/dev/null; then
+              candidate=""
             else
-              printf '%s\n' "$unresolved" > "$RUNNER_TEMP/conflicts.txt"
-              git merge --abort
-              echo "state=conflict" >> "$GITHUB_OUTPUT"
+              candidate="$(git rev-parse "refs/remotes/origin/$integration_branch")"
+            fi
+            if [ -z "$candidate" ]; then
+              # The PR branch is gone or unreachable; fall back to a fresh bot branch.
+              integration_pr=""
+              integration_branch="$SYNC_BRANCH"
+              integration_sha="$fork_sha"
+              base_sha="$fork_sha"
+            elif git merge-base --is-ancestor "$fork_sha" "$candidate"; then
+              # Normal case: the open PR already contains maiavm. Stack on it.
+              integration_sha="$candidate"
+              base_sha="$candidate"
+              stacked=1
+            elif git merge-base --is-ancestor "$candidate" "$fork_sha"; then
+              # maiavm already contains the PR's work; start from maiavm.
+              integration_sha="$fork_sha"
+              base_sha="$fork_sha"
+              integration_pr=""
+              integration_branch="$SYNC_BRANCH"
+            else
+              # Diverged (a hotfix landed on maiavm): fold maiavm into the PR
+              # head first, so its resolutions survive.
+              git checkout -q -B sync-work "$candidate"
+              if git merge --no-ff --no-commit "$fork_sha" >/dev/null 2>&1; then
+                git commit --no-verify --no-edit -m "sync: fold maiavm into the rolling sync branch"
+                integration_sha="$(git rev-parse HEAD)"
+                base_sha="$integration_sha"
+                stacked=1
+              else
+                git merge --abort
+                integration_sha="$fork_sha"
+                base_sha="$fork_sha"
+                integration_pr=""
+                integration_branch="$SYNC_BRANCH"
+              fi
             fi
           fi
 
-      - name: Push and open/update the rolling PR
-        if: steps.prep.outputs.state == 'clean'
+          # If the integration head already contains the target, we only need to
+          # wait for its PR to be merged.
+          if git merge-base --is-ancestor "$UPSTREAM_SHA" "$integration_sha"; then
+            echo "state=waiting" >> "$GITHUB_OUTPUT"
+            echo "integration_pr=$integration_pr" >> "$GITHUB_OUTPUT"
+            echo "integration_branch=$integration_branch" >> "$GITHUB_OUTPUT"
+            echo "Open sync branch $integration_branch already contains $UPSTREAM_SHA; waiting for merge."
+            exit 0
+          fi
+
+          echo "integration_pr=$integration_pr" >> "$GITHUB_OUTPUT"
+          echo "integration_branch=$integration_branch" >> "$GITHUB_OUTPUT"
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+          echo "stacked=$stacked" >> "$GITHUB_OUTPUT"
+          echo "state=ready" >> "$GITHUB_OUTPUT"
+          echo "MERGE_BASE=$(git merge-base "$base_sha" "$UPSTREAM_SHA")" >> "$GITHUB_ENV"
+          # This run's batch is measured from the integration head, not maiavm:
+          # when stacking, the PR already carries the earlier upstream commits.
+          behind="$(git rev-list --count "$base_sha..$UPSTREAM_SHA")"
+          echo "BEHIND=$behind" >> "$GITHUB_ENV"
+          echo "behind=$behind" >> "$GITHUB_OUTPUT"
+          echo "Stacking on $integration_branch ($base_sha), $behind upstream commits in this run ($maiavm_behind behind maiavm)."
+
+      - name: Merge upstream into the integration head
+        id: merge
+        if: steps.prep.outputs.state == 'ready'
         shell: bash
         run: |
           set -euo pipefail
-          git push --force-with-lease origin "$SYNC_BRANCH"
-          pr_number="$(gh pr list --repo "$GITHUB_REPOSITORY" --base maiavm \
-            --head "$SYNC_BRANCH" --state open --json number --jq '.[0].number')"
+          git checkout -q -B sync-work "${{ steps.prep.outputs.base_sha }}"
+
+          if git merge --no-ff --no-commit "$UPSTREAM_SHA"; then
+            git commit --no-verify --no-edit -m "Merge upstream/main into maiavm ($(date -u +%Y-%m-%d))"
+            echo "rerere_resolved=0" >> "$GITHUB_OUTPUT"
+            echo "state=clean" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          unresolved="$(git diff --name-only --diff-filter=U | sort)"
+          if [ -n "$unresolved" ]; then
+            printf '%s\n' "$unresolved" > "$RUNNER_TEMP/conflicts.txt"
+            git merge --abort
+            echo "state=conflict" >> "$GITHUB_OUTPUT"
+            echo "Conflicting files:"
+            cat "$RUNNER_TEMP/conflicts.txt"
+            exit 0
+          fi
+
+          # rerere with autoupdate resolves the working tree but leaves the merge
+          # in progress; commit it only when a merge is actually pending.
+          if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            git commit --no-verify --no-edit -m "Merge upstream/main into maiavm ($(date -u +%Y-%m-%d), rerere)"
+            echo "rerere_resolved=1" >> "$GITHUB_OUTPUT"
+            echo "state=clean" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "::error::git merge failed without conflicted paths; refusing to commit."
+          echo "state=error" >> "$GITHUB_OUTPUT"
+          exit 1
+
+      - name: Push the integration branch and open/update the rolling PR
+        if: steps.merge.outputs.state == 'clean'
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="${{ steps.prep.outputs.integration_branch }}"
+          pr_number="${{ steps.prep.outputs.integration_pr }}"
+          stacked="${{ steps.prep.outputs.stacked }}"
+
+          # A branch we stacked on is a fast-forward. A bot branch rebuilt from
+          # maiavm may have rewritten history, so use a lease.
+          if [ "$stacked" = "1" ]; then
+            git push origin "HEAD:$branch"
+          else
+            git push --force-with-lease origin "HEAD:$branch"
+          fi
+
+          # Which fork-patched files did upstream touch? Those are the ones a
+          # human should look at; everything else is safe to auto-merge.
+          merge_base="$(git merge-base "$FORK_SHA" "$UPSTREAM_SHA")"
+          fork_files="$(git diff --name-only "$merge_base" "$FORK_SHA" | sort -u)"
+          # Only what THIS run brought in: when stacking on an open PR, HEAD also
+          # differs from maiavm by that PR's earlier, already-reviewed merges.
+          merged_files="$(git diff --name-only "${{ steps.prep.outputs.base_sha }}" HEAD | sort -u)"
+          touched="$(comm -12 <(printf '%s\n' "$fork_files") <(printf '%s\n' "$merged_files") | sed '/^$/d')"
+          label="sync-safe"
+          if [ -n "$touched" ] || [ "$branch" != "$SYNC_BRANCH" ]; then
+            label="sync-review"
+          fi
+          other="sync-review"
+          [ "$label" = "sync-review" ] && other="sync-safe"
+
           rerere_note=""
-          if [ "${{ steps.prep.outputs.rerere_resolved }}" = "1" ]; then
+          if [ "${{ steps.merge.outputs.rerere_resolved }}" = "1" ]; then
             rerere_note="- Conflicts auto-resolved via \`git rerere\` (review carefully before merging)"
           fi
           {
@@ -162,57 +297,144 @@ jobs:
             echo ""
             echo "- Upstream commit: \`$UPSTREAM_SHA\`"
             echo "- \`maiavm\` before this merge: \`$FORK_SHA\`"
+            echo "- Integration branch: \`$branch\`"
             echo "- Merge base: \`$MERGE_BASE\`"
             echo "- Upstream commits brought in: $BEHIND"
             if [ -n "$rerere_note" ]; then echo "$rerere_note"; fi
             echo ""
-            echo "Review before merging — upstream behaviour changes reach production"
-            echo "through this PR. After merging, cut a tag with **maiavm release tag**"
-            echo "and canary one VM before bumping the hermes-deploy pin."
+            if [ "$label" = "sync-safe" ]; then
+              echo "This merge touches no fork-patched file. \`maiavm-sync-automerge\` will"
+              echo "merge it after **maiavm fork verify** passes."
+            else
+              echo "This merge touches the fork patch layer: review before merging."
+              if [ -n "$touched" ]; then
+                echo ""
+                echo "Fork-patched files upstream changed:"
+                echo ""
+                while IFS= read -r f; do [ -n "$f" ] && echo "- \`$f\`"; done <<<"$touched"
+              fi
+            fi
+            echo ""
+            echo "Production is tag-gated either way: after merging, cut a tag with"
+            echo "**maiavm release tag** and canary one VM before hermes-deploy's pin moves."
           } > "$RUNNER_TEMP/pr-body.md"
+
           if [ -n "$pr_number" ]; then
-            gh pr edit "$pr_number" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/pr-body.md"
-            echo "Updated PR #$pr_number"
+            if [ "$branch" = "$SYNC_BRANCH" ]; then
+              gh pr edit "$pr_number" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/pr-body.md" >/dev/null
+            else
+              # A human sync PR owns its write-up: append this run's summary
+              # instead of replacing it.
+              gh pr comment "$pr_number" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/pr-body.md" >/dev/null
+            fi
+            gh pr edit "$pr_number" --repo "$GITHUB_REPOSITORY" --add-label "$label" >/dev/null 2>&1 || true
+            gh pr edit "$pr_number" --repo "$GITHUB_REPOSITORY" --remove-label "$other" >/dev/null 2>&1 || true
+            echo "Updated PR #$pr_number ($label)"
           else
-            gh pr create --repo "$GITHUB_REPOSITORY" --base maiavm --head "$SYNC_BRANCH" \
+            pr_number="$(gh pr create --repo "$GITHUB_REPOSITORY" --base maiavm --head "$branch" \
               --title "sync: upstream main into maiavm ($(date -u +%Y-%m-%d))" \
-              --body-file "$RUNNER_TEMP/pr-body.md"
+              --body-file "$RUNNER_TEMP/pr-body.md" --label "$label" | sed -n 's#.*/pull/\([0-9]*\).*#\1#p')"
+            echo "Opened PR #$pr_number ($label)"
           fi
+          echo "SYNC_PR=$pr_number" >> "$GITHUB_ENV"
 
-      - name: Keep inherited upstream workflows disabled on fork
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          # Only maiavm-* workflows should stay active on the fork so upstream
-          # workflows targeting blacksmith-* runners never hang PR checks.
-          gh api "repos/$GITHUB_REPOSITORY/actions/workflows" --paginate \
-            --jq '.workflows[] | select(.state == "active" and ((.path | startswith(".github/workflows/maiavm-")) | not)) | .id' \
-            | while read -r wf_id; do
-                [ -n "$wf_id" ] || continue
-                gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$wf_id/disable" >/dev/null 2>&1 || true
-              done
-
-      - name: Report a conflict
-        if: steps.prep.outputs.state == 'conflict'
+      - name: Close a superseded conflict issue
+        if: steps.merge.outputs.state == 'clean'
         shell: bash
         run: |
           set -euo pipefail
+          issue_number="$(gh issue list --repo "$GITHUB_REPOSITORY" --label sync-conflict --state open \
+            --json number --jq '.[0].number // empty')"
+          [ -n "$issue_number" ] || exit 0
+          gh issue comment "$issue_number" --repo "$GITHUB_REPOSITORY" \
+            --body "Superseded by a clean sync at \`$UPSTREAM_SHA\` on \`${{ steps.prep.outputs.integration_branch }}\`." >/dev/null
+          gh issue close "$issue_number" --repo "$GITHUB_REPOSITORY" >/dev/null
+
+      - name: Preserve a blocked merge on a conflict branch
+        if: steps.merge.outputs.state == 'conflict'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_sha="${{ steps.prep.outputs.base_sha }}"
+          git checkout -q -B "$CONFLICT_BRANCH" "$base_sha"
+          # Re-do the merge and commit it WITH markers: the exact tree a human
+          # needs to resolve, based on the current integration head.
+          git merge --no-ff --no-commit "$UPSTREAM_SHA" >/dev/null 2>&1 || true
+          unresolved="$(git diff --name-only --diff-filter=U | sort)"
+          if [ -z "$unresolved" ]; then
+            echo "::warning::Conflict vanished on retry; the next scheduled run will pick it up."
+            exit 0
+          fi
+          git add -A
+          git commit --no-verify --no-edit -m "sync: conflicted merge of upstream/main ($(date -u +%Y-%m-%d)) — resolve markers"
+
+          # Never clobber a human resolution on the conflict branch.
+          skip_push=0
+          if git fetch --quiet origin "refs/heads/$CONFLICT_BRANCH:refs/remotes/origin/$CONFLICT_BRANCH" 2>/dev/null; then
+            human="$(git log --format='%ae%n%ce' "$base_sha..origin/$CONFLICT_BRANCH" 2>/dev/null \
+              | grep -vE '^(41898282\+github-actions\[bot\]@users\.noreply\.github\.com|noreply@github\.com)$' \
+              | head -1 || true)"
+            if [ -n "$human" ]; then
+              skip_push=1
+              echo "::warning::$CONFLICT_BRANCH carries a human commit ($human); leaving it untouched."
+            fi
+          fi
+          if [ "$skip_push" = "0" ]; then
+            git push --force-with-lease origin "HEAD:$CONFLICT_BRANCH"
+          fi
+
           {
             echo "## Upstream sync blocked"
             echo ""
-            echo "Could not merge \`$UPSTREAM_SHA\` into \`maiavm\` cleanly ($BEHIND commits behind)."
-            echo "The existing \`$SYNC_BRANCH\` branch and PR were left untouched."
+            echo "\`$UPSTREAM_SHA\` could not be merged into \`${{ steps.prep.outputs.integration_branch }}\` ($BEHIND commits in this run; maiavm is $MAIAVM_BEHIND behind upstream)."
+            echo "This draft branch contains the conflicted merge with markers so the resolution is not lost."
             echo ""
             echo "Conflicting files:"
             echo ""
-            while IFS= read -r f; do echo "- \`$f\`"; done < "$RUNNER_TEMP/conflicts.txt"
+            while IFS= read -r f; do [ -n "$f" ] && echo "- \`$f\`"; done < "$RUNNER_TEMP/conflicts.txt"
             echo ""
-            echo "Resolve locally with \`scripts/sync-upstream.ps1\` or on a \`sync/*\` branch from \`maiavm\` (\`git merge $UPSTREAM_SHA\`),"
-            echo "push it, and open a PR into \`maiavm\`. See FORK.md."
-          } >> "$GITHUB_STEP_SUMMARY"
-          cat "$GITHUB_STEP_SUMMARY"
+            echo "Resolve here, or locally with \`scripts/sync-upstream.ps1\` (it stacks on this branch),"
+            echo "then push and open a PR into \`maiavm\`. See FORK.md."
+          } > "$RUNNER_TEMP/conflict-body.md"
+
+          pr_number="$(gh pr list --repo "$GITHUB_REPOSITORY" --base maiavm --head "$CONFLICT_BRANCH" \
+            --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$pr_number" ]; then
+            gh pr edit "$pr_number" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/conflict-body.md" >/dev/null 2>&1 || true
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base maiavm --head "$CONFLICT_BRANCH" --draft \
+              --title "sync: resolve upstream conflicts ($(date -u +%Y-%m-%d))" \
+              --body-file "$RUNNER_TEMP/conflict-body.md" --label sync-conflict >/dev/null 2>&1 || true
+          fi
+
+          # One rolling tracking issue keeps the recurring file list visible, so
+          # patch-shrinking is driven by data instead of memory.
+          issue_number="$(gh issue list --repo "$GITHUB_REPOSITORY" --label sync-conflict --state open \
+            --json number --jq '.[0].number // empty')"
+          comment="$RUNNER_TEMP/conflict-comment.md"
+          {
+            echo "Upstream sync blocked on \`$(date -u +%Y-%m-%dT%H:%MZ)\`."
+            echo ""
+            echo "- Upstream: \`$UPSTREAM_SHA\`"
+            echo "- Integration branch: \`${{ steps.prep.outputs.integration_branch }}\`"
+            echo "- Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo ""
+            while IFS= read -r f; do [ -n "$f" ] && echo "- \`$f\`"; done < "$RUNNER_TEMP/conflicts.txt"
+          } > "$comment"
+          if [ -n "$issue_number" ]; then
+            gh issue comment "$issue_number" --repo "$GITHUB_REPOSITORY" --body-file "$comment" >/dev/null
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --label sync-conflict \
+              --title "Upstream sync conflicts" --body-file "$comment" >/dev/null
+          fi
+
+          cat "$RUNNER_TEMP/conflict-body.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Alert on a blocked merge
+        if: steps.merge.outputs.state == 'conflict'
+        shell: bash
+        run: |
+          set -euo pipefail
           send_alert() {
             local text="$1"
             if [ -n "${MAIAVM_SYNC_ALERT_TELEGRAM_TOKEN:-}" ] && [ -n "${MAIAVM_SYNC_ALERT_TELEGRAM_CHAT_ID:-}" ]; then
@@ -231,21 +453,23 @@ jobs:
               echo "::warning::No alert channel configured (set MAIAVM_SYNC_ALERT_TELEGRAM_TOKEN + _CHAT_ID, or MAIAVM_SYNC_ALERT_WEBHOOK); only this run's summary reports it."
             fi
           }
-          send_alert "maiavm upstream sync BLOCKED at $UPSTREAM_SHA ($BEHIND behind). Conflicting files: $(paste -sd, "$RUNNER_TEMP/conflicts.txt"). Resolve on a sync/* branch from maiavm and open a PR."
+          send_alert "maiavm upstream sync BLOCKED at $UPSTREAM_SHA (maiavm is $MAIAVM_BEHIND behind). Conflict branch: $CONFLICT_BRANCH. Files: $(paste -sd, "$RUNNER_TEMP/conflicts.txt")."
           exit 1
 
-      - name: Report a human-owned branch
-        if: steps.prep.outputs.state == 'human_branch'
+      - name: Keep inherited upstream workflows disabled on fork
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          {
-            echo "## Sync skipped: human resolution in progress"
-            echo ""
-            echo "\`$SYNC_BRANCH\` carries a commit not authored by the sync bot."
-            echo "Left untouched so a manual conflict resolution is never clobbered."
-            echo "Upstream commit considered: \`$UPSTREAM_SHA\` ($BEHIND behind)."
-          } >> "$GITHUB_STEP_SUMMARY"
-          cat "$GITHUB_STEP_SUMMARY"
+          # Only maiavm-* workflows should stay active on the fork so upstream
+          # workflows targeting blacksmith-* runners never hang PR checks.
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows" --paginate \
+            --jq '.workflows[] | select(.state == "active" and ((.path | startswith(".github/workflows/maiavm-")) | not)) | .id' \
+            | while read -r wf_id; do
+                [ -n "$wf_id" ] || continue
+                gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$wf_id/disable" >/dev/null 2>&1 || true
+              done
 
       - name: Report up to date
         if: steps.prep.outputs.state == 'uptodate'
@@ -255,4 +479,17 @@ jobs:
             echo "## Nothing to do"
             echo ""
             echo "\`maiavm\` already contains \`$UPSTREAM_SHA\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report waiting on the rolling PR
+        if: steps.prep.outputs.state == 'waiting'
+        shell: bash
+        run: |
+          {
+            echo "## Waiting on the rolling sync PR"
+            echo ""
+            echo "\`${{ steps.prep.outputs.integration_branch }}\` already contains \`$UPSTREAM_SHA\`."
+            if [ -n "${{ steps.prep.outputs.integration_pr }}" ]; then
+              echo "PR #${{ steps.prep.outputs.integration_pr }} is waiting for review/merge."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
