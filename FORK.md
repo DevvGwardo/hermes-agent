@@ -27,6 +27,10 @@ Upstream moves thousands of commits a day. The `maiavm-upstream-sync` workflow
 runs **3x/day** (06:17, 14:17, 22:17 UTC); you can also run it by hand and pass an
 explicit upstream commit. Each run:
 
+0. The `upstream` remote is **fetch-only**: its push URL is set to `no_push` by
+   the workflow and by `scripts/sync-upstream.ps1`, so no command can write to
+   `NousResearch/hermes-agent` by accident. Everything the automation writes goes
+   to `origin` (this fork).
 1. Mirrors upstream `main` to the `upstream` branch.
 2. Resolves one upstream commit for the run (the head of `main` at start, or the
    `upstream_sha` you passed) and records its SHA in the PR body.

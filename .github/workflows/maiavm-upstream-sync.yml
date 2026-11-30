@@ -89,6 +89,8 @@ jobs:
         run: |
           set -euo pipefail
           git remote add upstream https://github.com/NousResearch/hermes-agent.git
+          # Fork-only: make an accidental `git push upstream` fail locally.
+          git remote set-url --push upstream no_push
           git fetch --no-tags upstream main
           sha="${REQUESTED_SHA:-$(git rev-parse refs/remotes/upstream/main)}"
           git rev-parse --verify "$sha^{commit}" >/dev/null

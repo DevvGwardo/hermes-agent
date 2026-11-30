@@ -46,6 +46,7 @@ jobs:
           cd watchdog-git
           git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
           git remote add upstream "https://github.com/NousResearch/hermes-agent.git"
+          git remote set-url --push upstream no_push
           git fetch --no-tags --filter=blob:none origin maiavm
           git fetch --no-tags --filter=blob:none upstream main
           behind_commits="$(git rev-list --count origin/maiavm..upstream/main)"

@@ -38,6 +38,8 @@ if (-not (git config user.email)) { git config user.email "sync@localhost" }
 if (-not (git remote | Where-Object { $_ -eq "upstream" })) {
     git remote add upstream https://github.com/NousResearch/hermes-agent.git
 }
+# Fork-only: an accidental `git push upstream` must fail locally.
+git remote set-url --push upstream "no_push"
 
 Write-Host "Fetching origin/maiavm and upstream/main..."
 git fetch --no-tags origin maiavm
