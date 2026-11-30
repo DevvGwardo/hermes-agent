@@ -103,6 +103,11 @@ jobs:
 
       - name: Ensure sync labels exist
         shell: bash
+        env:
+          # Labels are issue metadata: use the workflow token, whose
+          # `issues: write` permission this job declares. The sync PAT is
+          # provisioned for contents/PRs/workflows and may not carry it.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           gh label create sync-safe --color 0e8a16 \
@@ -331,9 +336,12 @@ jobs:
             gh pr edit "$pr_number" --repo "$GITHUB_REPOSITORY" --remove-label "$other" >/dev/null 2>&1 || true
             echo "Updated PR #$pr_number ($label)"
           else
+            # Do not make the PR depend on label creation: a token without
+            # Issues write must still be able to open the sync PR.
             pr_number="$(gh pr create --repo "$GITHUB_REPOSITORY" --base maiavm --head "$branch" \
               --title "sync: upstream main into maiavm ($(date -u +%Y-%m-%d))" \
-              --body-file "$RUNNER_TEMP/pr-body.md" --label "$label" | sed -n 's#.*/pull/\([0-9]*\).*#\1#p')"
+              --body-file "$RUNNER_TEMP/pr-body.md" | sed -n 's#.*/pull/\([0-9]*\).*#\1#p')"
+            gh pr edit "$pr_number" --repo "$GITHUB_REPOSITORY" --add-label "$label" >/dev/null 2>&1 || true
             echo "Opened PR #$pr_number ($label)"
           fi
           echo "SYNC_PR=$pr_number" >> "$GITHUB_ENV"
@@ -402,9 +410,12 @@ jobs:
           if [ -n "$pr_number" ]; then
             gh pr edit "$pr_number" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/conflict-body.md" >/dev/null 2>&1 || true
           else
-            gh pr create --repo "$GITHUB_REPOSITORY" --base maiavm --head "$CONFLICT_BRANCH" --draft \
+            conflict_pr="$(gh pr create --repo "$GITHUB_REPOSITORY" --base maiavm --head "$CONFLICT_BRANCH" --draft \
               --title "sync: resolve upstream conflicts ($(date -u +%Y-%m-%d))" \
-              --body-file "$RUNNER_TEMP/conflict-body.md" --label sync-conflict >/dev/null 2>&1 || true
+              --body-file "$RUNNER_TEMP/conflict-body.md" | sed -n 's#.*/pull/\([0-9]*\).*#\1#p')"
+            if [ -n "$conflict_pr" ]; then
+              gh pr edit "$conflict_pr" --repo "$GITHUB_REPOSITORY" --add-label sync-conflict >/dev/null 2>&1 || true
+            fi
           fi
 
           # One rolling tracking issue keeps the recurring file list visible, so
