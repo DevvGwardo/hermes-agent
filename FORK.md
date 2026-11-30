@@ -25,48 +25,55 @@ GitHub opens fork PRs against the parent repo by default. When you open a PR, ch
 
 Upstream moves thousands of commits a day. The `maiavm-upstream-sync` workflow
 runs **3x/day** (06:17, 14:17, 22:17 UTC); you can also run it by hand and pass an
-explicit upstream commit. Batches stay small (~40–170 commits), and the run
-cache for `.git/rr-cache` lets `git rerere` replay conflict resolutions already
-made on this fork instead of failing on the same hunks over and over. Each run:
+explicit upstream commit. Each run:
 
 1. Mirrors upstream `main` to the `upstream` branch.
 2. Resolves one upstream commit for the run (the head of `main` at start, or the
    `upstream_sha` you passed) and records its SHA in the PR body.
 3. If `maiavm` already contains it, stops.
-4. Otherwise merges it into the single rolling branch **`bot/upstream-sync`**:
-   - **Clean merge:** force-with-lease updates that branch and creates or
-     updates ONE open PR into `maiavm`.
-   - **Conflicts:** `git rerere` with autoupdate commits the merge if it can
-     replay every resolution (flagged in the PR body as "auto-resolved — review
-     carefully"). Otherwise the existing branch and PR are left untouched, the
-     conflicting files go to the run summary and to `MAIAVM_SYNC_ALERT_WEBHOOK`
-     / the Telegram secrets if set, and the run fails.
-   - **Human commit on the branch:** skips, so a manual resolution is never
-     clobbered.
+4. Otherwise merges it into the **open rolling sync PR** when one exists
+   (`bot/upstream-sync` or `sync/upstream-*`), not into a fresh branch cut from
+   `maiavm`. This is the important part: a conflict resolved once stays resolved,
+   because the next merge is stacked on the tree that already carries the
+   resolution. With no open PR it creates `bot/upstream-sync` from `maiavm`.
+5. Labels the result:
+   - **`sync-safe`** — the merge touches no file in the fork patch layer. A
+     second workflow, `maiavm-sync-automerge`, merges it once **maiavm fork
+     verify** passes. This is what keeps `maiavm` near upstream when nobody is
+     watching the PR.
+   - **`sync-review`** — the merge touches a fork-patched file, or the rolling
+     branch is a human `sync/upstream-*` branch. Left open for review.
+   - **`sync-frozen`** — add this label to a branch the bot must never advance.
+6. If the merge conflicts and `git rerere` cannot replay every resolution, the
+   bot commits the merge **with its conflict markers** to
+   `bot/upstream-sync-conflict`, opens/updates a draft PR, and comments on the
+   single **sync-conflict** tracking issue with the file list. Nothing is
+   discarded, and the conflict tree is based on the current integration head.
 
-`maiavm-upstream-sync.yml` is the only writer of that branch. If you need to
-resolve a conflict by hand, work on a `sync/*` branch from `maiavm`, push it and
-open a PR; the bot will keep out of the way until it merges.
+A human resolution on the rolling branch is appended to, never force-pushed. If
+`maiavm` gains a hotfix while the PR is open, the bot folds `maiavm` into the PR
+head before merging upstream, so the PR's resolutions survive.
 
-**Cadence.** Detection/integration candidates are cut 3x/day rather than daily
-because a daily merge of a fast-moving upstream is not a reviewable unit: smaller
-batches with replayed `rerere` resolutions make each PR reviewable. Sync PRs are
-never auto-merged; review them like any other change, since upstream behaviour
-changes reach production through them. Release from a tag, never from the branch
-— cut `maiavm-YYYY.MM.DD` only after the upstream PR is merged, then canary one
-VM before hermes-deploy's pin moves.
+**Review and release.** `sync-safe` merges only upstream commits that touch no
+fork-patched file, after fork CI. `sync-review` still needs a human. Production
+is never affected by either: it pins a `maiavm-*` tag. Cut `maiavm-YYYY.MM.DD`
+only after the sync PR is merged, then canary one VM before hermes-deploy's pin
+moves.
 
 **Alerts.** Set the repo secret `MAIAVM_SYNC_ALERT_WEBHOOK` (Slack, Discord, or
 a Telegram webhook bridge) and/or `MAIAVM_SYNC_ALERT_TELEGRAM_TOKEN` +
 `MAIAVM_SYNC_ALERT_TELEGRAM_CHAT_ID` so a blocked sync reaches a human. These are
-optional and only affect alerting; without them, a conflict is visible only on
-the run page. `maiavm-sync-watchdog.yml` runs **2x/day** (07:49, 19:49 UTC) and is
-**lag-based**: it measures the real `origin/maiavm..upstream/main` commit lag and
-alerts when `maiavm` is more than 600 commits behind, when the last sync failed
-with no success in 48h, or when a sync PR has been open longer than 48h. If no
-sync run has happened in 18h it self-heals by dispatching
-`maiavm-upstream-sync.yml`. This replaced an older time-based watchdog that let
-the 2026-09-28 sync sit dead for five weeks unnoticed.
+optional and only affect alerting; without them, a conflict is visible on the run
+page and the `sync-conflict` issue. `maiavm-sync-watchdog.yml` runs **2x/day**
+(07:49, 19:49 UTC) and is **lag-based**: it measures the real
+`origin/maiavm..upstream/main` commit lag and alerts when `maiavm` is more than
+**250** commits behind, when the last sync failed with no success in **24h**,
+when 2 of the last 3 runs failed, when an open sync PR has waited more than
+**12h**, or when a `sync-conflict` issue has been open more than **12h**. If no
+sync run has happened in 12h it self-heals by dispatching the sync — unless a
+conflict issue is open, because re-dispatching a blocked merge only reproduces
+the same conflict. This replaced an older time-based watchdog that let the
+2026-09-28 sync sit dead for five weeks unnoticed.
 
 **Token.** Upstream often changes `.github/workflows/*`. The default `GITHUB_TOKEN` is not allowed to push workflow changes, and PRs it opens don't trigger CI. Add a fine-grained PAT as the repo secret **`MAIAVM_SYNC_TOKEN`** with these permissions on this repo only:
 
@@ -100,12 +107,14 @@ When a sync merge conflicts, use `scripts/sync-upstream.ps1` from a clean tree:
 ```
 
 It enables `rerere`, adds the `upstream` remote if needed, fetches `origin/maiavm`
-and `upstream/main`, reports how far the target commit is ahead, and creates
-`sync/upstream-YYYYMMDD` from `origin/maiavm` with a `--no-ff --no-commit` merge.
-Resolve the listed conflicts, then `git add -A && git commit`; `-Push` pushes the
-branch and `-OpenPr` opens the PR into `maiavm` for you. This mirrors what the bot
-does in CI, so the resolution is recorded in `.git/rr-cache` and replayed on the
-next sync instead of conflicting again.
+and `upstream/main`, reports how far the target commit is ahead, and **stacks the
+merge on the open rolling sync PR** when there is one (pass `-NoStack` to start
+from `origin/maiavm` instead). With no open PR it creates
+`sync/upstream-YYYYMMDD`. Resolve the listed conflicts, then
+`git add -A && git commit`; `-Push` pushes the branch and `-OpenPr` opens or
+updates the PR into `maiavm` for you. This mirrors what the bot does in CI, so
+the resolution is recorded in `.git/rr-cache` and stays in the branch history
+instead of being replayed from scratch on the next sync.
 
 ## Patch inventory and convergence roadmap
 

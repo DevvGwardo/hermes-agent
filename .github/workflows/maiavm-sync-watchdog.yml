@@ -12,6 +12,7 @@ on:
 permissions:
   actions: write
   contents: read
+  issues: read
   pull-requests: read
 
 jobs:
@@ -24,10 +25,14 @@ jobs:
       MAIAVM_SYNC_ALERT_TELEGRAM_TOKEN: ${{ secrets.MAIAVM_SYNC_ALERT_TELEGRAM_TOKEN }}
       MAIAVM_SYNC_ALERT_TELEGRAM_CHAT_ID: ${{ secrets.MAIAVM_SYNC_ALERT_TELEGRAM_CHAT_ID }}
       MAIAVM_SYNC_ALERT_WEBHOOK: ${{ secrets.MAIAVM_SYNC_ALERT_WEBHOOK }}
-      MAX_BEHIND_COMMITS: '600'
-      MAX_RUN_AGE_HOURS: '18'
-      MAX_SUCCESS_AGE_HOURS: '48'
-      MAX_OPEN_PR_HOURS: '48'
+      # Upstream moves ~600-800 commits/day. These thresholds leave room for one
+      # missed cron slot but alert before a sync PR can drift into a 1,000-commit
+      # merge that conflicts on everything.
+      MAX_BEHIND_COMMITS: '250'
+      MAX_RUN_AGE_HOURS: '12'
+      MAX_SUCCESS_AGE_HOURS: '24'
+      MAX_OPEN_PR_HOURS: '12'
+      MAX_CONFLICT_ISSUE_HOURS: '12'
     steps:
       - name: Check upstream commit lag and sync health
         shell: bash
@@ -50,7 +55,16 @@ jobs:
           last_any="$(jq -r '.created_at // empty' <<<"$last_run_json")"
           last_conclusion="$(jq -r '.conclusion // .status // empty' <<<"$last_run_json")"
           last_success="$(gh api "$api?status=success&per_page=1" --jq '.workflow_runs[0].created_at // empty')"
-          open_pr_created="$(gh pr list --repo "$GITHUB_REPOSITORY" --base maiavm --head bot/upstream-sync --state open --json createdAt --jq '.[0].createdAt // empty')"
+          recent_failures="$(gh api "$api?per_page=3" --jq '[.workflow_runs[] | select(.conclusion == "failure")] | length')"
+          open_pr_json="$(gh pr list --repo "$GITHUB_REPOSITORY" --base maiavm --state open \
+            --json number,headRefName,createdAt \
+            --jq '[.[] | select(.headRefName == "bot/upstream-sync" or (.headRefName | startswith("sync/upstream-")))] | first // empty')"
+          open_pr_created="$(jq -r '.createdAt // empty' <<<"${open_pr_json:-{}}")"
+          open_pr_label="$(jq -r 'if .headRefName then "#\(.number) (\(.headRefName))" else "" end' <<<"${open_pr_json:-{}}")"
+          conflict_issue_json="$(gh issue list --repo "$GITHUB_REPOSITORY" --label sync-conflict --state open \
+            --json number,createdAt --jq '.[0] // empty')"
+          conflict_issue_number="$(jq -r '.number // empty' <<<"${conflict_issue_json:-{}}")"
+          conflict_issue_created="$(jq -r '.createdAt // empty' <<<"${conflict_issue_json:-{}}")"
 
           now="$(date -u +%s)"
           age_hours() {
@@ -64,20 +78,35 @@ jobs:
           if [ -n "$open_pr_created" ]; then
             pr_age_h="$(age_hours "$open_pr_created")"
           fi
+          conflict_age_h=0
+          if [ -n "$conflict_issue_created" ]; then
+            conflict_age_h="$(age_hours "$conflict_issue_created")"
+          fi
 
           problems=""
           if [ "$run_age_h" -gt "$MAX_RUN_AGE_HOURS" ]; then
-            problems="${problems}Sync workflow has not run in ${run_age_h}h (last: ${last_any:-never}); dispatching now. "
-            gh workflow run "$wf" --repo "$GITHUB_REPOSITORY" --ref maiavm || true
+            problems="${problems}Sync workflow has not run in ${run_age_h}h (last: ${last_any:-never}). "
+            # Re-dispatching a blocked sync only reproduces the same conflict;
+            # wait for the conflict branch to be resolved first.
+            if [ -z "$conflict_issue_number" ]; then
+              problems="${problems}Dispatching it now. "
+              gh workflow run "$wf" --repo "$GITHUB_REPOSITORY" --ref maiavm || true
+            fi
           fi
           if [ "$last_conclusion" = "failure" ] && [ "$success_age_h" -gt "$MAX_SUCCESS_AGE_HOURS" ]; then
             problems="${problems}Latest sync run failed (${last_any}) and no success in ${success_age_h}h. "
+          fi
+          if [ "${recent_failures:-0}" -ge 2 ]; then
+            problems="${problems}${recent_failures} of the last 3 sync runs failed. "
           fi
           if [ "$behind_commits" -gt "$MAX_BEHIND_COMMITS" ]; then
             problems="${problems}maiavm is ${behind_commits} commits behind NousResearch/hermes-agent:main (threshold: ${MAX_BEHIND_COMMITS}). "
           fi
           if [ -n "$open_pr_created" ] && [ "$pr_age_h" -gt "$MAX_OPEN_PR_HOURS" ]; then
-            problems="${problems}Open bot/upstream-sync PR has been waiting ${pr_age_h}h. "
+            problems="${problems}Open sync PR ${open_pr_label} has been waiting ${pr_age_h}h. "
+          fi
+          if [ -n "$conflict_issue_number" ] && [ "$conflict_age_h" -gt "$MAX_CONFLICT_ISSUE_HOURS" ]; then
+            problems="${problems}Conflict issue #${conflict_issue_number} has been open ${conflict_age_h}h. "
           fi
 
           {
@@ -86,7 +115,9 @@ jobs:
             echo "- Upstream lag: **${behind_commits}** commits behind \`NousResearch/hermes-agent:main\`"
             echo "- Last sync run: ${last_any:-never} (${run_age_h}h ago, conclusion: ${last_conclusion:-none})"
             echo "- Last successful sync: ${last_success:-never} (${success_age_h}h ago)"
-            echo "- Open sync PR age: ${open_pr_created:-none} (${pr_age_h}h)"
+            echo "- Failed runs in the last 3: ${recent_failures:-0}"
+            echo "- Open sync PR: ${open_pr_label:-none} (${pr_age_h}h)"
+            echo "- Conflict issue: ${conflict_issue_number:+\\#${conflict_issue_number} }${conflict_issue_created:-none} (${conflict_age_h}h)"
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
 

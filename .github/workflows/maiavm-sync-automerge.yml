@@ -1,0 +1,78 @@
+name: maiavm sync auto-merge
+
+# Fork-only (see FORK.md). Merges a rolling upstream sync PR once fork CI passes,
+# but ONLY when the sync workflow labelled it `sync-safe`: the merge touched no
+# file in the fork patch layer, so there is nothing fork-specific to review.
+# Syncs that touch fork-patched files stay open with `sync-review`.
+#
+# This is what keeps `maiavm` near upstream when nobody is watching the PR. It
+# never ships anything: production pins a `maiavm-*` tag, and the release
+# runbook still requires a canary VM before hermes-deploy's pin moves.
+
+on:
+  workflow_run:
+    workflows: ["maiavm fork verify"]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: write
+  pull-requests: write
+
+jobs:
+  merge:
+    if: >
+      github.repository == 'DevvGwardo/hermes-agent' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.MAIAVM_SYNC_TOKEN || github.token }}
+    steps:
+      - name: Merge a safe rolling sync PR
+        shell: bash
+        run: |
+          set -euo pipefail
+          pr_json="$(gh pr list --repo "$GITHUB_REPOSITORY" --base maiavm --state open \
+            --json number,headRefName,headRefOid,isDraft,mergeable,labels \
+            --jq '[.[] | select(.headRefName == "bot/upstream-sync")
+                        | select(.isDraft == false)
+                        | select(.mergeable == "MERGEABLE")
+                        | select(([.labels[].name] | index("sync-safe")) != null)
+                        | select(([.labels[].name] | index("sync-frozen")) == null)] | first // empty')"
+          if [ -z "$pr_json" ]; then
+            echo "No safe rolling sync PR is waiting; nothing to do."
+            exit 0
+          fi
+
+          pr_number="$(jq -r '.number' <<<"$pr_json")"
+          head_sha="$(jq -r '.headRefOid' <<<"$pr_json")"
+
+          # The workflow that just passed may have run on an older head (the sync
+          # bot force-updates the branch). Only merge when the checks we are
+          # looking at belong to the current head.
+          if [ "$head_sha" != "${{ github.event.workflow_run.head_sha }}" ]; then
+            echo "PR #$pr_number head moved since the check run; leaving it to the next run."
+            exit 0
+          fi
+
+          # Re-read the checks for this head: the workflow_run event can arrive
+          # before every other check in the suite settles.
+          checks_json="$(gh pr checks "$pr_number" --repo "$GITHUB_REPOSITORY" --json state --jq '.' 2>/dev/null || echo '[]')"
+          if [ "$(jq 'length' <<<"$checks_json")" -eq 0 ]; then
+            echo "PR #$pr_number has no checks yet; not merging."
+            exit 0
+          fi
+          if ! jq -e 'all(.[]; .state == "SUCCESS" or .state == "SKIPPED" or .state == "NEUTRAL")' <<<"$checks_json" >/dev/null; then
+            echo "PR #$pr_number still has non-success checks; not merging."
+            exit 0
+          fi
+
+          state="$(gh pr view "$pr_number" --repo "$GITHUB_REPOSITORY" --json state --jq '.state')"
+          if [ "$state" != "OPEN" ]; then
+            echo "PR #$pr_number is already $state; nothing to merge."
+            exit 0
+          fi
+          echo "Merging safe rolling sync PR #$pr_number at $head_sha"
+          gh pr merge "$pr_number" --repo "$GITHUB_REPOSITORY" --merge --delete-branch=false
