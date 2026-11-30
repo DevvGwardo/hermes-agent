@@ -2391,9 +2391,6 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         category), the same set ``/skills list`` shows."""
         try:
             from tools.skills_tool import find_all_skills, sort_skills
-            # No ``include_editorial``: upstream also dropped the kwarg here; the pinned
-            # fork's find_all_skills does not accept it, and with an autospec'd test the
-            # kwarg would 500 here.
             skills = sort_skills(find_all_skills(skip_disabled=False))
         except Exception:
             logger.exception("GET /v1/skills failed")
