@@ -31,6 +31,9 @@ CLIENT_CAPABILITIES_FIELD = "client_capabilities"
 SUPPORTED_CLIENT_CAPABILITIES = frozenset({"clarify", "secret"})
 # Same budget as the TUI secret.request bridge (tui_gateway/server.py::_block default).
 SECRET_PROMPT_TIMEOUT_S = 300.0
+# Reply persisted when the user never answers before the deadline — the legacy
+# non-response text agent/context_compressor.py matches on.
+TIMEOUT_RESPONSE = "The user did not provide a response"
 
 
 def parse_client_capabilities(header_value: Any, body_value: Any) -> frozenset[str]:
@@ -122,27 +125,41 @@ class RunPromptBroker:
         from hermes_cli.config import save_env_value_secure
         return {**save_env_value_secure(env_var, value), "skipped": False, "message": "ok"}
 
-    def clarify(self, question, choices, multi_select: bool = False, questions=None) -> str:
-        """``clarify_tool`` callback (batch-capable); same wire/answer shapes as the TUI bridge."""
+    def clarify(self, questions, callback=None) -> Dict[str, Any]:
+        """``clarify_tool``'s synchronous callback contract: ``callback(normalized_questions) ->
+        {"answers": {qid: raw | None}, "outcome", "notice"?}``. The dashboard wire keeps the
+        TUI-bridge shapes: one flat card for a single question, the qid batch card for several."""
         from tools.clarify_gateway import get_clarify_timeout
-        from tools.clarify_tool import TIMEOUT_RESPONSE
         timeout = float(get_clarify_timeout())
-        if questions:
-            wire = [{"qid": e["qid"], "question": e["question"], "choices": e["choices"],
-                     "multi_select": bool(e["multi_select"])} for e in questions]
-            answered, entry = self._ask("clarify", {"questions": wire}, timeout,
-                                        batch_qids=[e["qid"] for e in questions])
-            if entry.answer is not None:  # whole-batch answer (or cancel-all "")
-                return entry.answer
-            result: Dict[str, Any] = {"answers": dict(entry.batch_answers)}
+
+        def reply_for(answered: bool, entry: _Pending, answers: Dict[str, Any]) -> Dict[str, Any]:
             if not answered:
-                result["timed_out"] = True
-            return json.dumps(result, ensure_ascii=False)
-        fields: Dict[str, Any] = {"question": question, "choices": choices}
-        if multi_select:
-            fields["multi_select"] = True
-        answered, entry = self._ask("clarify", fields, timeout)
-        return (entry.answer or "") if answered else TIMEOUT_RESPONSE
+                return {"answers": answers, "outcome": "timed_out", "notice": TIMEOUT_RESPONSE}
+            if entry.answer == "":  # stop/close releases every waiter with ""
+                return {"answers": {}, "outcome": "cancelled"}
+            return {"answers": answers, "outcome": "submitted"}
+
+        if len(questions) == 1:
+            card = questions[0]
+            fields: Dict[str, Any] = {"question": card["question"], "choices": card["choices"]}
+            if card["multi_select"]:
+                fields["multi_select"] = True
+            answered, entry = self._ask("clarify", fields, timeout)
+            return reply_for(answered, entry, {card["qid"]: entry.answer if answered else None})
+
+        wire = [{"qid": e["qid"], "question": e["question"], "choices": e["choices"],
+                 "multi_select": bool(e["multi_select"])} for e in questions]
+        answered, entry = self._ask("clarify", {"questions": wire}, timeout,
+                                    batch_qids=[e["qid"] for e in questions])
+        if answered and entry.answer is not None:
+            # Whole-batch answer: a JSON object of {qid: answer}; cancel-all "" handled in reply_for.
+            try:
+                whole = json.loads(entry.answer)
+            except (TypeError, ValueError):
+                whole = None
+            if isinstance(whole, dict):
+                return {"answers": whole, "outcome": "submitted"}
+        return reply_for(answered, entry, dict(entry.batch_answers or {}))
 
     # -- HTTP side ---------------------------------------------------------------------
 

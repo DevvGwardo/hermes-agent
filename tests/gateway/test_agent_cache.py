@@ -16,7 +16,7 @@ import pytest
 from hermes_cli.config import DEFAULT_CONFIG, cfg_get
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
-from tools import browser_session_lifecycle as bt_lifecycle
+from browser import session_lifecycle as bt_lifecycle
 
 def _make_runner():
     """Create a minimal GatewayRunner with just the cache infrastructure."""
@@ -869,6 +869,7 @@ class TestKeyCmdCredentialKeepsTheCachedAgent:
     def test_turns_reuse_the_agent_and_a_replaced_agent_is_released(self):
         from types import SimpleNamespace
         from gateway.config import Platform
+        from gateway.session import SessionSource
 
         from gateway.run_turn_runner import TurnRunner
 
@@ -885,8 +886,8 @@ class TestKeyCmdCredentialKeepsTheCachedAgent:
         ctx = SimpleNamespace(session_key=self.SESSION_KEY, session_id="sid-1", user_config={},
                               enabled_toolsets=["hermes-telegram"], _interrupt_depth=0,
                               interim_assistant_messages_enabled=False,
-                              source=SimpleNamespace(platform=Platform.TELEGRAM, chat_id="1",
-                                                     user_id="u1", user_id_alt=None))
+                              source=SessionSource(platform=Platform.TELEGRAM, chat_id="1",
+                                                   user_id="u1", user_id_alt=None))
         turn = TurnRunner(runner, ctx)
         built = []
         turn._build_fresh_agent = lambda *a, **k: built.append(MagicMock()) or built[-1]
@@ -908,6 +909,7 @@ class TestKeyCmdCredentialKeepsTheCachedAgent:
     def test_an_agent_replaced_mid_turn_is_released_once_that_turn_ends(self):
         from types import SimpleNamespace
         from gateway.config import Platform
+        from gateway.session import SessionSource
 
         from gateway.run_turn_runner import TurnRunner
 
@@ -925,8 +927,8 @@ class TestKeyCmdCredentialKeepsTheCachedAgent:
         ctx = SimpleNamespace(session_key=self.SESSION_KEY, session_id="sid-1", user_config={},
                               enabled_toolsets=["hermes-telegram"], _interrupt_depth=0,
                               interim_assistant_messages_enabled=False,
-                              source=SimpleNamespace(platform=Platform.TELEGRAM, chat_id="1",
-                                                     user_id="u1", user_id_alt=None))
+                              source=SessionSource(platform=Platform.TELEGRAM, chat_id="1",
+                                                   user_id="u1", user_id_alt=None))
         turn = TurnRunner(runner, ctx)
         turn._MIDTURN_RELEASE_POLL_S = 0.0
         built = []

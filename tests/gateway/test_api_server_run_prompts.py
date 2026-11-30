@@ -18,6 +18,15 @@ _SECRET_ENTRY = {"name": "DEMO_API_KEY", "prompt": "Enter the demo key", "help":
 _SECRET_VALUE = "sk-demo-VERY-secret-value-123"
 
 
+def resolve_multiple_toolsets(names) -> list[str]:
+    """Union of the real ``toolsets.resolve_toolset`` over a list of toolset names."""
+    from toolsets import resolve_toolset
+    tools: list[str] = []
+    for name in names:
+        tools.extend(resolve_toolset(name))
+    return tools
+
+
 def _app(adapter: APIServerAdapter) -> web.Application:
     app = web.Application()
     app["api_server_adapter"] = adapter
@@ -148,7 +157,8 @@ async def test_clarify_multi_select_answer_reaches_tool_result():
     from tools.clarify_tool import clarify_tool
     adapter = APIServerAdapter(PlatformConfig(enabled=True))
     agent, result = _agent(lambda a: json.loads(clarify_tool(
-        "Which envs?", ["staging", "prod", "dev"], multi_select=True, callback=a.clarify_callback)))
+        [{"question": "Which envs?", "choices": ["staging", "prod", "dev"], "multi_select": True}],
+        callback=a.clarify_callback)))
     async with TestClient(TestServer(_app(adapter))) as cli:
         with patch.object(adapter, "_create_agent", return_value=agent) as create:
             run_id = (await (await cli.post("/v1/runs", json={"input": "x"},
@@ -164,7 +174,8 @@ async def test_clarify_multi_select_answer_reaches_tool_result():
     assert request["question"] == "Which envs?" and request["multi_select"] is True
     assert request["choices"][1:] == ["prod", "dev"]
     assert wrong_kind.status == 409 and ok.status == 200
-    assert result["value"]["user_response"] == ["staging", "prod"]
+    assert result["value"]["responses"][0]["user_response"] == ["staging", "prod"]
+    assert result["value"]["responses"][0]["status"] == "answered"
 
 
 @pytest.mark.asyncio
@@ -172,7 +183,7 @@ async def test_clarify_batch_locks_per_question_until_all_answered():
     from tools.clarify_tool import clarify_tool
     adapter = APIServerAdapter(PlatformConfig(enabled=True))
     agent, result = _agent(lambda a: json.loads(clarify_tool(
-        "", questions=[{"question": "Name?"}, {"question": "Color?", "choices": ["red", "blue"]}],
+        [{"question": "Name?"}, {"question": "Color?", "choices": ["red", "blue"]}],
         callback=a.clarify_callback)))
     async with TestClient(TestServer(_app(adapter))) as cli:
         with patch.object(adapter, "_create_agent", return_value=agent):
@@ -198,7 +209,8 @@ async def test_stop_releases_a_blocked_prompt():
     released = threading.Event()
 
     def _body(agent):
-        value = agent.clarify_callback("Proceed?", None)
+        value = agent.clarify_callback(
+            [{"qid": "q0", "question": "Proceed?", "choices": None, "multi_select": False}])
         released.set()
         return value
 
@@ -217,7 +229,6 @@ async def test_stop_releases_a_blocked_prompt():
 
 def test_clarify_tool_is_offered_only_to_declaring_clients(monkeypatch):
     """Real api_server toolset resolution: clarify stays off unless the run asks for it."""
-    from toolsets import resolve_multiple_toolsets
     captured = []
 
     class FakeAgent:
@@ -231,7 +242,7 @@ def test_clarify_tool_is_offered_only_to_declaring_clients(monkeypatch):
     monkeypatch.setattr("gateway.run.GatewayRunner._load_reasoning_config", staticmethod(lambda model="": {}))
     monkeypatch.setattr("gateway.run.GatewayRunner._load_fallback_model", staticmethod(lambda: None))
     adapter = APIServerAdapter(PlatformConfig(enabled=True))
-    monkeypatch.setattr(adapter, "_ensure_session_db", lambda: None)
+    monkeypatch.setattr(adapter, "_open_and_cache_session_db", lambda home: None)
     monkeypatch.setattr(adapter, "_session_model_override_for", lambda *_: None)
     adapter._create_agent(session_id="plain")
     adapter._create_agent(session_id="declared", extra_toolsets=["clarify"])
