@@ -23,7 +23,9 @@ import tools.async_delegation as ad
 import tools.async_delegation_recovery_hints as hints
 from gateway.status import get_process_start_time
 from persistence import PersistenceError
-from persistence.authority.coordination import DELEGATION_CLAIM_STALE_SECONDS, DelegationRecovery, OwnerStamp, RecordedOwner
+from persistence.authority.coordination import (
+    DELEGATION_CLAIM_STALE_SECONDS, DelegationRecovery, OwnerStamp, RecordedOwner, extract_durable_result,
+)
 from persistence.sqlite._holder import StoreHolder
 from tests.contracts.authority.test_coordination import dead_pid
 from tests.persistence_sqlite.authority.conftest import NOW
@@ -215,7 +217,7 @@ def test_recover_abandoned(backend, scope_a, monkeypatch):
     def legacy():
         count = ad.recover_abandoned_delegations()
         with sqlite3.connect(path) as conn:
-            legacy_after.update({r[0]: (json.loads(r[1]), json.loads(r[2])) for r in conn.execute(
+            legacy_after.update({r[0]: (json.loads(r[1]), extract_durable_result(r[1], r[2])) for r in conn.execute(
                 "SELECT delegation_id, event_json, result_json FROM async_delegations WHERE state='unknown'")})
         return count
 
