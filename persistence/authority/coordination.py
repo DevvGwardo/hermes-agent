@@ -12,6 +12,7 @@ What each group of verbs does:
 
 from __future__ import annotations
 
+import json
 import logging
 import random
 import re
@@ -42,6 +43,7 @@ __all__ = [
     "DELEGATION_RETENTION_SECONDS",
     "DELEGATION_ROUTE_KEYS",
     "DELEGATION_TASK_KEYS",
+    "DURABLE_RESULT_KEYS",
     "OBLIGATION_FLOOD_MARKER",
     "OBLIGATION_MAX_ATTEMPTS",
     "OBLIGATION_MAX_ROWS",
@@ -68,8 +70,10 @@ __all__ = [
     "RetryCandidate",
     "RetryDue",
     "acquire_turn_lease_waiting",
+    "extract_durable_result",
     "flood_not_before",
     "is_flood_error",
+    "result_delta",
     "turn_lease_holder_pid",
 ]
 
@@ -111,6 +115,47 @@ DELEGATION_EVENT_KEYS = DELEGATION_TASK_KEYS | frozenset(DELEGATION_ROUTE_KEYS) 
     "api_calls", "duration_seconds", "total_duration_seconds", "results", "live_transcripts",
     "group", "exit_reason", "stalled_after_quiet_seconds", "stall_threshold_seconds",
     "stall_phase", "stall_grace_seconds"})
+
+#: Result keys mirrored in ``event_json`` and reconstructed on read without duplicating them in ``result_json``.
+DURABLE_RESULT_KEYS = (
+    "status", "summary", "error", "results", "api_calls", "duration_seconds",
+    "total_duration_seconds", "live_transcripts", "group", "exit_reason", "model",
+    "last_known_status", "task_transcripts", "transcript_tails", "git_state_hint",
+    "resumable_subagent_ids", "waiting_to_resume",
+    "stalled_after_quiet_seconds", "stall_threshold_seconds", "stall_phase", "stall_grace_seconds",
+)
+
+
+def result_delta(event: JsonValue, result: JsonValue) -> Optional[dict[str, Any]]:
+    """Return only ``result`` fields not already stored identically in ``event``, or ``None``."""
+    if not isinstance(result, dict):
+        return None
+    if not isinstance(event, dict):
+        return result or None
+    delta = {k: v for k, v in result.items() if k not in event or event[k] != v}
+    return delta or None
+
+
+def extract_durable_result(event_json: Optional[str], result_json: Optional[str]) -> Optional[dict[str, Any]]:
+    """Reconstruct the durable result dict from ``event_json`` plus any ``result_json`` delta/partial."""
+    if event_json is None and result_json is None:
+        return None
+    try:
+        parsed_event = json.loads(event_json) if event_json else None
+    except Exception:
+        parsed_event = None
+    event = parsed_event if isinstance(parsed_event, dict) else {}
+    try:
+        parsed_result = json.loads(result_json) if result_json else None
+    except Exception:
+        parsed_result = None
+    raw_result = parsed_result if isinstance(parsed_result, dict) else {}
+    if not event:
+        return raw_result if result_json is not None else None
+    extracted = {k: event[k] for k in DURABLE_RESULT_KEYS if k in event}
+    if raw_result:
+        extracted.update(raw_result)
+    return extracted
 
 #: Redelivery attempts an obligation may spend.
 OBLIGATION_MAX_ATTEMPTS = 3

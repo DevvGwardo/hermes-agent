@@ -271,6 +271,7 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str, 
     from tools.delegate_tool_resumable import continuable_of
     now = time.time()
     records = {sid: record for sid, (record, _stopped) in recovered.items()}
+    git_hints: dict[Optional[str], Optional[str]] = {}
     recoveries, promised_ids = [], set()
     for row in ledger.list_inflight_delegations():
         if alive(row.owner_pid, row.owner_started_at):
@@ -289,7 +290,10 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str, 
         from tools.async_delegation_recovery_hints import git_state_hint, transcript_tails
         if tails := transcript_tails(diagnostics["task_transcripts"]):
             diagnostics["transcript_tails"] = tails
-        if hint := git_state_hint(task.get("owner_cwd")):
+        owner_cwd = task.get("owner_cwd")
+        if owner_cwd not in git_hints:
+            git_hints[owner_cwd] = git_state_hint(owner_cwd)
+        if hint := git_hints[owner_cwd]:
             diagnostics["git_state_hint"] = hint
         silent = False
         if continuable := continuable_of(ledger, delegation_id, recovered):
