@@ -107,7 +107,7 @@ print(json.dumps([{"event": event, "message": format_process_notification(event)
         tails = event.get("transcript_tails") or {}
         assert set(tails) == set(paths)
         for index, tail in tails.items():
-            assert "kickoff" in tail and tail in item["message"]
+            assert "goal:" in tail and tail in item["message"]
         assert "uncommitted file(s)" in event["git_state_hint"]
         assert event["git_state_hint"] in item["message"]
     assert set(by_index) == ({'1'} if missing_writer else {'0', '1'} if split else {'0'})

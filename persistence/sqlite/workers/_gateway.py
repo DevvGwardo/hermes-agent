@@ -15,6 +15,7 @@ import time
 from persistence.authority.coordination import (
     COMPLETION_DELIVERIES, DELEGATION_COMPLETION_STATUSES, DELEGATION_EVENT_KEYS,
     DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_ORIGIN_SOURCES, DELEGATION_ROUTE_KEYS, DELEGATION_TASK_KEYS,
+    extract_durable_result, result_delta,
 )
 from persistence.authority.vocabulary import admission_fingerprint
 from persistence.core.errors import AuthorityRefusal
@@ -248,9 +249,10 @@ def _complete(holder, conn, session_id, payload, *, execution_id):
     _number(event.get('completed_at'))
     if row['state'] != 'running':
         raise AuthorityRefusal('admission_conflict')
+    delta = result_delta(event, payload['result'])
     conn.execute('''UPDATE async_delegations SET state=?,completed_at=?,updated_at=?,event_json=?,result_json=?,
         delivery_state=? WHERE delegation_id=?''', (event['status'], event['completed_at'], time.time(),
-        json.dumps(event), json.dumps(payload['result']), delivery, event['delegation_id']))
+        json.dumps(event), json.dumps(delta) if delta is not None else None, delivery, event['delegation_id']))
     return {'value': None}
 
 
@@ -277,7 +279,7 @@ def _read(holder, conn, session_id, payload, *, execution_id):
     row = _owned(conn, session_id, execution_id, payload['delegation_id'])
     return {'value': {key: row[key] for key in ('delegation_id', 'origin_session', 'state', 'dispatched_at',
         'completed_at', 'delivery_state', 'delivery_attempts', 'origin_session_id')} |
-        {'result': json.loads(row['result_json']) if row['result_json'] else None}}
+        {'result': extract_durable_result(row['event_json'], row['result_json'])}}
 
 
 # ``delegation.claim``: claim a finished delegation's pending delivery; each claim spends one attempt.
