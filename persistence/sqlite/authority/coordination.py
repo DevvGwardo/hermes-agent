@@ -27,7 +27,7 @@ from persistence.authority.coordination import (
     DELEGATION_ORPHAN_STALE_SECONDS, DELEGATION_REPLAY_MAX_AGE_SECONDS, DELEGATION_RETENTION_SECONDS,
     TURN_LEASE_SWEEP_GRACE_SECONDS, DelegationRecord, DelegationRecovery, DeliveryState, FinishedDelegationRow,
     HandoffState, HandoffStatus, InflightDelegation, OrphanCompletion, OwnerStamp, PendingCompletion, PendingHandoff,
-    RecordedOwner,
+    RecordedOwner, extract_durable_result, result_delta,
 )
 from persistence.authority.subagents import SubagentLimits, SubagentRecovery
 from process_identity import holder_process_is_dead
@@ -490,12 +490,13 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         if delivery not in COMPLETION_DELIVERIES:
             raise AuthorityRefusal("invalid_params", field="delivery")
         now = time.time()
+        delta = result_delta(event, result)
         def _do(conn):
             conn.execute("""UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
                    event_json=?, result_json=?, delivery_state=?
                    WHERE delegation_id=?""",
                 (state, completed_at, now,
-                 json.dumps(event), json.dumps(result), delivery, delegation_id))
+                 json.dumps(event), json.dumps(delta) if delta is not None else None, delivery, delegation_id))
         with translated():
             self._ledger_write(_do)
 
@@ -526,10 +527,12 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             recover_subagents(conn, subagent_recoveries, limits, now)
             recovered = 0
             for recovery in recoveries:
+                delta = result_delta(recovery.event, recovery.result)
                 cursor = conn.execute("""UPDATE async_delegations SET state='unknown', completed_at=?,
                        updated_at=?, event_json=?, result_json=?, delivery_state=?
                        WHERE delegation_id=? AND state=? AND updated_at=?""",
-                    (recovery.completed_at, now, json.dumps(recovery.event), json.dumps(recovery.result),
+                    (recovery.completed_at, now, json.dumps(recovery.event),
+                     json.dumps(delta) if delta is not None else None,
                      recovery.delivery, recovery.delegation_id, recovery.expected_state,
                      recovery.expected_updated_at))
                 recovered += cursor.rowcount
@@ -688,15 +691,17 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
     def get_delegation(self, *, delegation_id: DelegationId) -> Optional[DelegationRecord]:
         def _read(conn):
             return conn.execute("""SELECT origin_session, state, dispatched_at, completed_at,
-                          result_json, delivery_state, delivery_attempts,
+                          event_json, result_json, delivery_state, delivery_attempts,
                           origin_session_id
                    FROM async_delegations WHERE delegation_id=?""", (delegation_id,)).fetchone()
         with translated():
             row = self._ledger_read(_read)
-        return None if row is None else DelegationRecord(
+        if row is None:
+            return None
+        return DelegationRecord(
             delegation_id=delegation_id, origin_session=row[0], state=row[1], dispatched_at=row[2],
-            completed_at=row[3], result=json.loads(row[4]) if row[4] else None,
-            delivery_state=DeliveryState(row[5]), delivery_attempts=row[6], origin_session_id=row[7] or "")
+            completed_at=row[3], result=extract_durable_result(row[4], row[5]),
+            delivery_state=DeliveryState(row[6]), delivery_attempts=row[7], origin_session_id=row[8] or "")
 
     # A session's delegations finished inside the failure window, newest first; the caller expands failed
     # tasks.
@@ -710,7 +715,8 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         owner_sql = " OR ".join(f"{col}=?" for col, _ in selectors)
         def _read(conn):
             return conn.execute(
-                f"""SELECT delegation_id, state, dispatched_at, completed_at, task_json, result_json FROM async_delegations
+                f"""SELECT delegation_id, state, dispatched_at, completed_at, task_json, event_json, result_json
+                    FROM async_delegations
                     WHERE ({owner_sql}) AND state!='running' AND completed_at >= ?
                     ORDER BY completed_at DESC LIMIT ?""",
                 (*(val for _, val in selectors), cutoff, limit)).fetchall()
@@ -718,8 +724,9 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             rows = self._ledger_read(_read)
         return tuple(FinishedDelegationRow(
             delegation_id=DelegationId(delegation_id), state=state, dispatched_at=dispatched_at,
-            completed_at=completed_at, task=_json_object(task_json), result=_json_object(result_json))
-            for delegation_id, state, dispatched_at, completed_at, task_json, result_json in rows)
+            completed_at=completed_at, task=_json_object(task_json),
+            result=extract_durable_result(event_json, result_json) or {})
+            for delegation_id, state, dispatched_at, completed_at, task_json, event_json, result_json in rows)
 
     # The candidates of ``recover_abandoned_delegations``, with the ``updated_at`` its conditional update
     # compares.

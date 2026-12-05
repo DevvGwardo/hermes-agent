@@ -146,6 +146,26 @@ _TRUNCATED_SUMMARY_NOTE = (
     "may be incomplete. Verify before relying on it, or re-dispatch "
     "the unfinished part.]")
 
+_INTERRUPTED_PARTIAL_NOTE = (
+    "[INCOMPLETE / PARTIAL OUTPUT — subagent was interrupted before completing; "
+    "do NOT treat the text below as a finished answer.]")
+
+
+def _partial_output_lines(status: str, summary: str) -> list[str]:
+    if status == "interrupted":
+        return [
+            _INTERRUPTED_PARTIAL_NOTE,
+            "--- partial output before interruption ---",
+            summary,
+            "--- end partial output ---",
+        ]
+    return [
+        f"[INCOMPLETE / PARTIAL OUTPUT — status={status}; do NOT treat the text below as a finished answer.]",
+        "--- partial output ---",
+        summary,
+        "--- end partial output ---",
+    ]
+
 
 def _is_truncated(entry: dict) -> bool:
     return bool(entry.get("truncated") or entry.get("exit_reason") == "max_iterations")
@@ -328,7 +348,7 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
         elif r_summary:
             if r_error:
                 lines.append(f"({r_status}: {r_error})")
-            lines += ["Partial output:", r_summary]
+            lines += _partial_output_lines(r_status, r_summary)
         else:
             lines.append(f"(no summary — status={r_status}" + (f": {r_error}" if r_error else "") + ")")
         if r_status not in _DONE:
@@ -370,12 +390,16 @@ def _format_async_delegation(evt: dict) -> str:
         return _format_batch_delegation(evt, deleg_id, completed_at)
     status, summary, error = evt.get("status") or "completed", evt.get("summary"), evt.get("error")
     truncated = _is_truncated(evt)
+    is_interrupted = status == "interrupted"
     lines = _preamble(
         evt,
-        f"[ASYNC DELEGATION COMPLETE — {deleg_id}]",
-        "A background subagent you dispatched earlier has finished. You may "
-        "have moved on since dispatching it; the full task source is below so "
-        "you can act on the result or re-dispatch if things have changed.",
+        f"[ASYNC DELEGATION INTERRUPTED — {deleg_id}]" if is_interrupted else f"[ASYNC DELEGATION COMPLETE — {deleg_id}]",
+        ("A background subagent you dispatched earlier was interrupted before completing. Any partial "
+         "output below is incomplete — do NOT treat it as a finished answer.")
+        if is_interrupted else
+        ("A background subagent you dispatched earlier has finished. You may "
+         "have moved on since dispatching it; the full task source is below so "
+         "you can act on the result or re-dispatch if things have changed."),
         completed_at, with_goal=True)
     lines += _notice_lines([evt]) + [
         f"Status: {status}" + (f"   API calls: {evt['api_calls']}" if evt.get("api_calls") is not None else "")
@@ -387,14 +411,14 @@ def _format_async_delegation(evt: dict) -> str:
             lines.append(_TRUNCATED_SUMMARY_NOTE)
         lines.append(summary)
     else:
-        if status == "interrupted":
+        if is_interrupted:
             lines.append("The subagent was interrupted before completing" + (f": {error}" if error else "."))
         else:  # error / timeout / failed / unknown (owner died)
             lines.append(
                 f"The subagent did not complete successfully (status={status})." + (f"\n{error}" if error else ""))
             lines += _recovery_lines(evt)
         if summary:
-            lines += ["Partial output:", summary]
+            lines += _partial_output_lines(status, summary)
     return "\n".join(lines)
 
 

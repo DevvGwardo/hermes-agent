@@ -383,3 +383,29 @@ def test_throttle_runs_at_most_one_sweep_per_home_per_interval(tmp_path, monkeyp
             ad.maybe_sweep_orphaned_completions(q, now=101.0)
         ad.maybe_sweep_orphaned_completions(q, now=100.0 + ad.ORPHAN_SWEEP_INTERVAL_S + 1)
     assert calls == [str(tmp_path / "a"), str(tmp_path / "b"), str(tmp_path / "a")]
+
+
+def test_recover_abandoned_delegations_avoids_result_json_duplication_and_caches_git_hint(tmp_path, monkeypatch):
+    from tools import async_delegation_recovery_hints as hints
+
+    home = tmp_path / "home"
+    home.mkdir()
+    git_calls = []
+    monkeypatch.setattr(hints, "git_state_hint", lambda cwd: (git_calls.append(cwd), f"main @ abc ({cwd})")[1])
+    with _Home(home):
+        for did in ("d-abandoned-1", "d-abandoned-2"):
+            ad._persist_dispatch({
+                "delegation_id": did, "session_key": "bot-chat", "origin_ui_session_id": "",
+                "parent_session_id": "p", "dispatched_at": time.time() - 10, "goal": f"goal {did}",
+            })
+            _set(home, did, owner_pid=99999999, owner_started_at=1)
+        assert ad.recover_abandoned_delegations() == 2
+        assert len(git_calls) == 1
+        for did in ("d-abandoned-1", "d-abandoned-2"):
+            row = _row(home, did)
+            assert row["state"] == "unknown"
+            assert row["event_json"] is not None
+            assert row["result_json"] is None
+            durable = ad.get_durable_delegation(did)
+            assert durable is not None and durable["result"]["status"] == "unknown"
+            assert durable["result"]["git_state_hint"] == f"main @ abc ({git_calls[0]})"

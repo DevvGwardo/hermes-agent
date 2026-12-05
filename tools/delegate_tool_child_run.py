@@ -661,6 +661,8 @@ def _build_result_entry(
                         and (t := flatten_message_text(m.get("content")).strip()) not in placeholders), "")
         if partial:
             interrupt_note, summary = summary.strip(), partial
+        elif summary.strip() == "Operation interrupted.":
+            interrupt_note, summary = summary.strip(), ""
         if (stale_after := result.get("_stale_stop_seconds")) is not None:
             # The heartbeat's stale verdict stopped it (``await_child``): a timeout, as when it never unwinds.
             status = exit_reason = "timeout"
