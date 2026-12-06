@@ -92,12 +92,17 @@ async def standalone_lifespan(app: "FastAPI"):
             if hosted_room_start_cancel.is_set():
                 _hosted_groups.stop_hosted_room_service(timeout=1.0)
 
-    hosted_room_start_thread = threading.Thread(
-        target=_start_hosted_rooms,
-        daemon=True,
-        name="hosted-room-startup",
-    )
-    hosted_room_start_thread.start()
+    # dashboard.sessions=gateway: rooms ride the relayed socket to the gateway, which runs its own service.
+    from hermes_cli.web_server_session_relay import hosted_rooms_on_gateway
+
+    hosted_room_start_thread: threading.Thread | None = None
+    if not hosted_rooms_on_gateway(app):
+        hosted_room_start_thread = threading.Thread(
+            target=_start_hosted_rooms,
+            daemon=True,
+            name="hosted-room-startup",
+        )
+        hosted_room_start_thread.start()
 
     # Desktop-spawned backends fire cron jobs themselves, since the app has no
     # gateway running the scheduler. Server `hermes dashboard` is unaffected —
@@ -161,23 +166,36 @@ async def standalone_lifespan(app: "FastAPI"):
 
     start_background_bootstrap()
 
+<<<<<<< HEAD
     # maiavm fork: GitHub notifications for the Nub Agent app bell (no token = no network).
     from hermes_cli.notifications_bus import start_github_poller
 
     notifications_stop = start_github_poller()
+=======
+    # dashboard.sessions=gateway (the default): /api/ws sockets are piped to the gateway.
+    from hermes_cli.web_server_session_relay import start_session_relay
+
+    session_relay = start_session_relay(app)
+>>>>>>> f103bc3a9adecfc63f70c924988eb8f631fb027d
 
     try:
         yield
     finally:
+<<<<<<< HEAD
         if notifications_stop is not None:
             notifications_stop.set()
+=======
+        if session_relay is not None:
+            await session_relay.stop()  # releases the gateway; one it auto-started idle-exits on its own
+>>>>>>> f103bc3a9adecfc63f70c924988eb8f631fb027d
         try:
             tui_gateway.server.clear_tui_message_injector()
         except Exception:
             logger.debug("TUI message injector clear skipped", exc_info=True)
-        hosted_room_start_cancel.set()
-        _hosted_groups.stop_hosted_room_service(timeout=5.0)
-        hosted_room_start_thread.join(timeout=1.0)
+        if hosted_room_start_thread is not None:
+            hosted_room_start_cancel.set()
+            _hosted_groups.stop_hosted_room_service(timeout=5.0)
+            hosted_room_start_thread.join(timeout=1.0)
         if cron_stop is not None:
             cron_stop.set()
         pty_reaper_task.cancel()
