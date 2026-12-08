@@ -129,7 +129,10 @@ class _SyncBackKnobs(NamedTuple):
     config lock is reentrant even when held) and passing the values down keeps
     the worker off the config lock's slow path — the resolve also warms
     ``_LOAD_CONFIG_CACHE``, so the worker's own reads stay on the lock-free
-    fast path.
+    fast path. Residual (2026-12-08 review): the worker still enters the owner
+    scope and calls ``get_files_fn``, whose config reads land on those warmed
+    caches — only a config change between resolve and worker read re-opens the
+    slow path, bounded by the wall clock.
     """
 
     lock_timeout_s: float
@@ -455,7 +458,11 @@ class FileSyncManager:
             # read would silently take the launch profile's terminal.* knobs. The
             # scope binding holds no lock, so resolving before the transaction lock
             # cannot invert lock order — and the worker never re-reads config.
-            with self._owner_scope(teardown=True):
+            # teardown_in_progress outermost (2026-12-08 review LOW): a GC pass during
+            # knob resolution hands another env's cleanup off instead of re-taking the
+            # .sync.lock flock this thread holds (#158591), same as before the scoped
+            # resolution moved inside.
+            with teardown_in_progress(), self._owner_scope(teardown=True):
                 resolved = knobs if knobs is not None else _sync_back_knobs()
                 # Bounded: a wedged holder must surface as a skip, not queue forever.
                 if not self._transaction_lock.acquire(timeout=resolved.lock_timeout_s):
@@ -463,12 +470,9 @@ class FileSyncManager:
                                    resolved.lock_timeout_s)
                     return
                 acquired = True
-                # teardown_in_progress: a GC pass inside this sync-back hands another env's
-                # cleanup off instead of re-taking the .sync.lock flock this thread holds (#158591).
-                with teardown_in_progress():
-                    # The home in effect (the owner's once bound): the same home get_files_fn maps into.
-                    self._sync_back_transaction(
-                        hermes_home=hermes_home or get_hermes_home(), knobs=resolved)
+                # The home in effect (the owner's once bound): the same home get_files_fn maps into.
+                self._sync_back_transaction(
+                    hermes_home=hermes_home or get_hermes_home(), knobs=resolved)
         finally:
             if acquired:
                 self._transaction_lock.release()

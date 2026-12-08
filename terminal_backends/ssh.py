@@ -379,7 +379,10 @@ class SSHEnvironment(BaseEnvironment):
             argv = self._build_ssh_command() + [shlex.join(bash_argv(exec_group_kill_script(pidfile)))]
             killer = launch_remote_kill(argv, label="ssh-remote-kill")
             if killer is not None:
-                proc._hermes_remote_kill_started = True  # ty: ignore[missing-attribute]
+                # Kill must never raise: a non-settable handle keeps its
+                # once-only guard unset rather than skipping the local kill.
+                with contextlib.suppress(AttributeError):
+                    proc._hermes_remote_kill_started = True  # ty: ignore[missing-attribute]
                 self._pending_remote_kills = [*(p for p in self._pending_remote_kills if p.poll() is None), killer]
         super()._kill_process(proc)
 

@@ -393,6 +393,11 @@ def _select_new_servers(servers: dict[str, dict]) -> dict[str, dict]:
         inflight_stdio = sum(
             1 for name in connecting_names
             if not isinstance(servers.get(name), dict) or "url" not in servers[name])
+        # Connecting keys from other scopes (multiplex) have no config in this
+        # pass to classify; count them conservatively as stdio — fail-safe
+        # over-deferral beats two profiles each spending the full cap.
+        current_keys = set(keys.values())
+        inflight_stdio += sum(1 for key in _store.connecting if key not in current_keys)
         helper_budget = helper_cap - _lifecycle.live_stdio_helper_count() - inflight_stdio
         stdio_pending = [k for k, v in new_servers.items() if "url" not in v]
         if helper_budget < len(stdio_pending):

@@ -44,6 +44,18 @@ def test_cap_still_defers_when_live_helpers_fill_it(monkeypatch):
     assert mgr._select_new_servers(_servers(3)) == {}
 
 
+def test_cap_counts_other_scope_inflight_conservatively(monkeypatch):
+    from tools.mcp.models import get_runtime_store
+
+    monkeypatch.setattr(mgr._lifecycle, "max_live_helpers", lambda: 3)
+    monkeypatch.setattr(mgr._lifecycle, "live_stdio_helper_count", lambda: 0)
+    # Another profile's selected-but-unspawned connects: no config in this pass
+    # to classify them, so they count against the budget conservatively.
+    get_runtime_store().connecting.update({("foreign", "profile-b"), ("foreign2", "profile-b")})
+
+    assert len(mgr._select_new_servers(_servers(5))) == 1
+
+
 def test_http_candidates_are_not_capped(monkeypatch):
     monkeypatch.setattr(mgr._lifecycle, "max_live_helpers", lambda: 1)
     monkeypatch.setattr(mgr._lifecycle, "live_stdio_helper_count", lambda: 99)
