@@ -502,6 +502,58 @@ class TestRemoteKillOnTimeout:
         assert env._pending_remote_kills == [killer]
         proc.kill.assert_called_once()
 
+    def _attach_output(self, env, proc, *chunks):
+        from terminal_backends.environment_output import _BoundedOutputCollector
+
+        out = _BoundedOutputCollector(10_000)
+        out.watch_cwd_marker(env._cwd_marker)
+        for chunk in chunks:
+            out.append(chunk)
+        proc._hermes_wait_output = out
+        return out
+
+    def test_a_finished_wrapper_only_kills_the_client(self, monkeypatch):
+        """The wrapper printed its closing CWD marker: what holds the channel is a job it
+        left in the background, which must survive — no remote kill (fork H2 guard)."""
+        env = SSHEnvironment(host="h", user="u")
+        proc, _ = self._spawn(monkeypatch, env)
+        self._attach_output(env, proc, "started\n", f"\n{env._cwd_marker}/opt/data/workspace{env._cwd_marker}\n")
+        launched = []
+        monkeypatch.setattr(ssh_env, "launch_remote_kill", lambda *a, **k: launched.append(a))
+        env._kill_process(proc)
+        assert launched == []
+        proc.kill.assert_called_once()
+
+    def test_a_still_running_wrapper_is_killed_remotely(self, monkeypatch):
+        env = SSHEnvironment(host="h", user="u")
+        proc, _ = self._spawn(monkeypatch, env)
+        self._attach_output(env, proc, "still waiting...\n")
+        killer = MagicMock()
+        killer.poll.return_value = None
+        monkeypatch.setattr(ssh_env, "launch_remote_kill", lambda *a, **k: killer)
+        env._kill_process(proc)
+        assert env._pending_remote_kills == [killer]
+
+    def test_a_second_kill_does_not_launch_a_second_remote_kill(self, monkeypatch):
+        env = SSHEnvironment(host="h", user="u")
+        proc, _ = self._spawn(monkeypatch, env)
+        killer = MagicMock()
+        killer.poll.return_value = None
+        launches = []
+        monkeypatch.setattr(ssh_env, "launch_remote_kill",
+                            lambda *a, **k: launches.append(a) or killer)
+        env._kill_process(proc)
+        env._kill_process(proc)  # base backstop may call again: one remote kill only
+        assert len(launches) == 1
+        assert proc.kill.call_count == 2
+
+    def test_marker_split_across_chunks_is_seen(self, monkeypatch):
+        env = SSHEnvironment(host="h", user="u")
+        proc, _ = self._spawn(monkeypatch, env)
+        line = f"\n{env._cwd_marker}/opt/data/workspace{env._cwd_marker}\n"
+        out = self._attach_output(env, proc, "out" + line[:7], line[7:20], line[20:])
+        assert out.cwd_marker_seen
+
 
 def _spawn_group(argv):
     return subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)

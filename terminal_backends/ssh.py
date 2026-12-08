@@ -15,7 +15,7 @@ from typing import Iterable
 
 from hermes_constants import socket_safe_tmpdir
 from terminal_backends.environment import BaseEnvironment, EnvironmentConnectionError
-from terminal_backends.environment_output import _popen_bash
+from terminal_backends.environment_output import _BoundedOutputCollector, _popen_bash
 from terminal_backends.file_sync import (
     FileSyncManager, iter_sync_files, quoted_mkdir_command, quoted_rm_command, unique_parent_dirs)
 from terminal_backends.remote_common import (
@@ -355,16 +355,31 @@ class SSHEnvironment(BaseEnvironment):
         proc._hermes_exec_pidfile = pidfile  # ty: ignore[missing-attribute]  # kill metadata, not a pipe
         return proc
 
+    def _wrapper_finished(self, proc) -> bool:
+        """True when the call's wrapper already printed its closing CWD marker line (its last
+        action; matched as it streamed, see _BoundedOutputCollector.watch_cwd_marker):
+        what still holds the channel open is then a job it left in the background (``cmd &``,
+        the process registry's ``( nohup … ) &``), which must survive the call as on the
+        local backend. Maiavm fork guard (2026-12-08 review H2) over upstream's pidfile kill."""
+        out = getattr(proc, "_hermes_wait_output", None)
+        return isinstance(out, _BoundedOutputCollector) and out.cwd_marker_seen
+
     def _kill_process(self, proc):
         """Kill ``proc``'s remote command over a separate ssh (the ControlMaster when one is up),
         then the local client. Killing only the client closes the channel: sshd does not signal a
         session without a pty, so the command kept running on the host. Never waits for the round
-        trip (``launch_remote_kill``); the base ``_force_kill_process`` (hard exit) lands here too."""
+        trip (``launch_remote_kill``); the base ``_force_kill_process`` (hard exit) lands here too.
+
+        Maiavm fork: skip the remote kill when the wrapper already finished (see
+        ``_wrapper_finished``) and launch at most one remote kill per handle — the base
+        backstop may call this again, and a second launch would only leak a ``.stop`` file."""
         pidfile = getattr(proc, "_hermes_exec_pidfile", None)
-        if pidfile:
+        if pidfile and getattr(proc, "_hermes_remote_kill_started", False) is not True \
+                and not self._wrapper_finished(proc):
             argv = self._build_ssh_command() + [shlex.join(bash_argv(exec_group_kill_script(pidfile)))]
             killer = launch_remote_kill(argv, label="ssh-remote-kill")
             if killer is not None:
+                proc._hermes_remote_kill_started = True  # ty: ignore[missing-attribute]
                 self._pending_remote_kills = [*(p for p in self._pending_remote_kills if p.poll() is None), killer]
         super()._kill_process(proc)
 

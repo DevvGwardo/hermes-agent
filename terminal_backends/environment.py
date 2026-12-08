@@ -524,6 +524,14 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         """
         if output is None:
             output = _new_output_collector(proc, bounded_capture)
+        # Maiavm fork: expose the collector + closing-cwd-marker watch on the
+        # handle so SSHEnvironment._kill_process can spare a wrapper that already
+        # finished (only a background job holds the channel). See H2, 2026-12-08.
+        try:
+            output.watch_cwd_marker(self._cwd_marker)
+            proc._hermes_wait_output = output  # ty: ignore[missing-attribute]
+        except AttributeError:
+            pass
         drain_stop = threading.Event() if yield_handler is not None else None
         drain_thread = _start_drain_thread(proc, output, drain_stop)
         _now = time.monotonic()
