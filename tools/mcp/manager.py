@@ -385,7 +385,15 @@ def _select_new_servers(servers: dict[str, dict]) -> dict[str, dict]:
         # are live, so a wedged box's churn cannot outpace the orphan sweeps. Deferred names
         # are simply not candidates this round — the next register pass retries them once the
         # herd thins. (helper_cap resolved before the lock; the count must not re-take it.)
-        helper_budget = helper_cap - _lifecycle.live_stdio_helper_count()
+        # In-flight stdio connects from earlier passes count too: they sit in
+        # _store.connecting but have not spawned into _stdio_pids yet, so without
+        # this a slow MCP loop lets consecutive passes each spend the full budget
+        # (2026-12-08 review M2). HTTP configs (with url) spawn no process.
+        connecting_names = {name for name, key in keys.items() if key in _store.connecting}
+        inflight_stdio = sum(
+            1 for name in connecting_names
+            if not isinstance(servers.get(name), dict) or "url" not in servers[name])
+        helper_budget = helper_cap - _lifecycle.live_stdio_helper_count() - inflight_stdio
         stdio_pending = [k for k, v in new_servers.items() if "url" not in v]
         if helper_budget < len(stdio_pending):
             # Fan-out cap: keep at most `helper_budget` of the new stdio candidates (HTTP
