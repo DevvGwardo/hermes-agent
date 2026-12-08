@@ -63,8 +63,9 @@ The same hunks failed every run between 2026-11-28 and 2026-11-30:
 
 Merged upstream `main` into `maiavm` in one rolling-style merge (14 files / 22 hunks).
 Patch surface vs upstream afterwards: 94 files. Superseded-and-dropped fork code:
-ssh token kill + `watch_cwd_marker` (`environment.py`/`environment_output.py` back to
-0-diff), `strip_env_line_breaks`, `_strip_inline_comment` (deleted upstream).
+ssh token kill (the `watch_cwd_marker` stream scan was restored over upstream's
+pidfile kill in the review pass — finished-wrapper guard, see FORK.md),
+`strip_env_line_breaks`, `_strip_inline_comment` (deleted upstream).
 Ported: credential-files internal-state deny → `terminal_backends/credential_files.py`;
 MCP helper cap → `tools/mcp/runtime.py` (count without re-taking `_store.lock`);
 file_sync bounded locks composed under upstream profile-owner scoping.

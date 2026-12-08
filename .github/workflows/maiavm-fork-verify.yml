@@ -51,4 +51,5 @@ jobs:
             tests/terminal_backends/test_credential_files.py \
             tests/terminal_backends/test_file_sync_bounds.py \
             tests/terminal_backends/test_file_sync_back.py \
-            tests/agent/test_secret_scope.py
+            tests/agent/test_secret_scope.py \
+            tests/tools/mcp/test_mcp_helper_cap.py
