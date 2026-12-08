@@ -134,11 +134,20 @@ class _SyncBackKnobs(NamedTuple):
 
     lock_timeout_s: float
     max_bytes: int
+    # Resolved on the same calling thread (2026-12-08 review H1/M1): everything
+    # the worker used to re-read from config mid-sync-back — the skills opt-in,
+    # the allowed-roots list it implies, and the upload-only credential paths.
+    sync_back_skills: bool = False
+    allowed_roots: tuple[Path, ...] = ()
+    credential_paths: frozenset[str] = frozenset()
 
 
 def _sync_back_knobs() -> _SyncBackKnobs:
     return _SyncBackKnobs(
-        lock_timeout_s=_sync_back_lock_timeout_s(), max_bytes=_sync_back_max_bytes())
+        lock_timeout_s=_sync_back_lock_timeout_s(), max_bytes=_sync_back_max_bytes(),
+        sync_back_skills=_sync_back_skills_enabled(),
+        allowed_roots=tuple(_sync_back_allowed_roots()),
+        credential_paths=frozenset(_credential_host_paths()))
 
 
 def _sync_back_skills_enabled() -> bool:
@@ -321,9 +330,10 @@ class FileSyncManager:
         next cycle retries everything. Skipped (returning normally) while the owning profile's
         config is unavailable: another profile's files are never uploaded in its place."""
         # Bounded: a wedged holder must skip a cycle, not queue forever.
-        if not self._transaction_lock.acquire(timeout=_sync_back_lock_timeout_s()):
+        lock_timeout_s = _sync_back_lock_timeout_s()
+        if not self._transaction_lock.acquire(timeout=lock_timeout_s):
             logger.warning("file_sync: transaction lock busy for >%.0fs — skipping this sync cycle",
-                           _sync_back_lock_timeout_s())
+                           lock_timeout_s)
             return
         try:
             with self._owner_scope() as in_owner:
@@ -438,21 +448,30 @@ class FileSyncManager:
 
         The config knobs are resolved on the CALLING thread (see ``_SyncBackKnobs``);
         pass ``knobs`` when invoking from the sync_back_bounded worker."""
-        resolved = knobs if knobs is not None else _sync_back_knobs()
-        # Bounded: a wedged holder must surface as a skip, not queue forever.
-        if not self._transaction_lock.acquire(timeout=resolved.lock_timeout_s):
-            logger.warning("sync_back: transaction lock busy for >%.0fs — skipping sync-back",
-                           resolved.lock_timeout_s)
-            return
+        acquired = False
         try:
-            # teardown_in_progress: a GC pass inside this sync-back hands another env's cleanup
-            # off instead of re-taking the .sync.lock flock this thread holds (#158591).
-            with self._owner_scope(teardown=True), teardown_in_progress():
-                # The home in effect (the owner's once bound): the same home get_files_fn maps into.
-                self._sync_back_transaction(
-                    hermes_home=hermes_home or get_hermes_home(), knobs=resolved)
+            # Resolve the knobs inside the owning profile's scope: teardown usually
+            # runs on a finalizer/reaper thread with no scope bound, so an unscoped
+            # read would silently take the launch profile's terminal.* knobs. The
+            # scope binding holds no lock, so resolving before the transaction lock
+            # cannot invert lock order — and the worker never re-reads config.
+            with self._owner_scope(teardown=True):
+                resolved = knobs if knobs is not None else _sync_back_knobs()
+                # Bounded: a wedged holder must surface as a skip, not queue forever.
+                if not self._transaction_lock.acquire(timeout=resolved.lock_timeout_s):
+                    logger.warning("sync_back: transaction lock busy for >%.0fs — skipping sync-back",
+                                   resolved.lock_timeout_s)
+                    return
+                acquired = True
+                # teardown_in_progress: a GC pass inside this sync-back hands another env's
+                # cleanup off instead of re-taking the .sync.lock flock this thread holds (#158591).
+                with teardown_in_progress():
+                    # The home in effect (the owner's once bound): the same home get_files_fn maps into.
+                    self._sync_back_transaction(
+                        hermes_home=hermes_home or get_hermes_home(), knobs=resolved)
         finally:
-            self._transaction_lock.release()
+            if acquired:
+                self._transaction_lock.release()
 
     def sync_back_bounded(self, timeout_s: float | None = None) -> bool:
         """sync_back under a wall clock, for teardown paths: True when it completed, False when
@@ -465,8 +484,12 @@ class FileSyncManager:
         can interrupt the caller mid-``load_config`` (lock held), and a worker-side knob read
         would then block on that lock while the caller waits on the worker (see
         ``_SyncBackKnobs``)."""
-        timeout = timeout_s if timeout_s is not None else _sync_back_cleanup_timeout_s()
-        knobs = _sync_back_knobs()
+        # Resolve inside the owner's scope on this thread (see sync_back): a
+        # secondary profile's teardown must use its own terminal.* knobs, not
+        # the launch profile's.
+        with self._owner_scope(teardown=True):
+            timeout = timeout_s if timeout_s is not None else _sync_back_cleanup_timeout_s()
+            knobs = _sync_back_knobs()
         done = threading.Event()
 
         def _run() -> None:
@@ -564,7 +587,7 @@ class FileSyncManager:
                             f"sync-back lock {lock_path.name} still held after {timeout_s:.0f}s "
                             "(another sandbox's sync is wedged) — giving up")
                     time.sleep(0.2)
-            self._sync_back_impl()
+            self._sync_back_impl(knobs=knobs)
         finally:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -577,6 +600,7 @@ class FileSyncManager:
         sync_back_bounded worker (resolved on the calling thread — see ``_SyncBackKnobs``)."""
         if self._bulk_download_fn is None:
             raise RuntimeError("_sync_back_impl called without bulk_download_fn")
+        resolved = knobs if knobs is not None else _sync_back_knobs()
 
         # Cache file mapping once to avoid O(n*m) from repeated iteration
         try:
@@ -600,7 +624,7 @@ class FileSyncManager:
                 tar_size = os.path.getsize(tar_path)
             except OSError:
                 tar_size = 0
-            max_bytes = (knobs if knobs is not None else _sync_back_knobs()).max_bytes
+            max_bytes = resolved.max_bytes
             if tar_size > max_bytes:
                 logger.warning(
                     "sync_back: remote tar is %d bytes (cap %d, override with terminal.%s) — skipping extraction",
@@ -611,8 +635,10 @@ class FileSyncManager:
                 with tarfile.open(tar_path) as tar:
                     tar.extractall(staging, filter="data")
 
-                upload_only = self._upload_only_host_paths | _credential_host_paths()
-                allowed_roots = [Path(os.path.realpath(root)) for root in (self._sync_back_roots_fn or _sync_back_allowed_roots)()]
+                upload_only = self._upload_only_host_paths | set(resolved.credential_paths)
+                roots_source = (self._sync_back_roots_fn() if self._sync_back_roots_fn is not None
+                                else resolved.allowed_roots)
+                allowed_roots = [Path(os.path.realpath(root)) for root in roots_source]
                 applied = 0
                 refused: list[str] = []
                 for dirpath, _dirnames, filenames in os.walk(staging):

@@ -135,8 +135,11 @@ class TestFlockIsBounded:
         _patch_lock_timeout(monkeypatch, 2.0)
         impl = MagicMock()
         monkeypatch.setattr(manager, "_sync_back_impl", impl)
-        manager._sync_back_locked(tmp_path / ".sync.lock")
-        impl.assert_called_once()
+        knobs = file_sync._sync_back_knobs()
+        manager._sync_back_locked(tmp_path / ".sync.lock", knobs)
+        # The resolved knobs must reach the impl on the POSIX branch too —
+        # dropping them here was the 2026-12-08 review's H1.
+        impl.assert_called_once_with(knobs=knobs)
 
 
 class TestConfigKnobs:
@@ -185,11 +188,30 @@ class TestWorkerNeverLoadsConfig:
 
         monkeypatch.setattr(file_sync, "_sync_back_lock_timeout_s", _recorder("lock", 5.0))
         monkeypatch.setattr(file_sync, "_sync_back_max_bytes", _recorder("bytes", 1 << 30))
+        monkeypatch.setattr(file_sync, "_sync_back_skills_enabled", _recorder("skills", False))
+        monkeypatch.setattr(file_sync, "_credential_host_paths", _recorder("credpaths", set()))
 
         manager = _manager(tmp_path)
+        # Seed pushed state so the transaction actually reaches _sync_back_impl —
+        # the previous version of this test passed vacuously on the
+        # no-prior-push early return and never exercised the worker path.
+        manager._pushed_hashes["/root/.hermes/x"] = "abc"
+        impl_calls: list[tuple[str, object]] = []
+
+        def _impl(knobs=None):
+            impl_calls.append((threading.current_thread().name, knobs))
+
+        monkeypatch.setattr(manager, "_sync_back_impl", _impl)
         assert manager.sync_back_bounded(timeout_s=15.0) is True
 
-        # The knobs were read… (lock + bytes, via _sync_back_knobs)
-        assert {name for name, _ in calls} == {"lock", "bytes"}
-        # …and every read happened on the calling thread, never in the worker.
+        # Every knob resolver ran… (lock, bytes, skills opt-in, credential paths)
+        assert {name for name, _ in calls} == {"lock", "bytes", "skills", "credpaths"}
+        # …on the calling thread, never in the worker.
         assert {thread for _, thread in calls} == {"MainThread"}
+        # And the impl ran on the worker WITH the resolved knobs threaded through.
+        assert len(impl_calls) == 1
+        worker_thread, knobs = impl_calls[0]
+        assert worker_thread == "hermes-sync-back"
+        assert knobs is not None
+        assert knobs.lock_timeout_s == 5.0 and knobs.max_bytes == 1 << 30
+        assert knobs.sync_back_skills is False
