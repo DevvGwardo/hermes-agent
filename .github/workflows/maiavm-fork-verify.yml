@@ -44,6 +44,7 @@ jobs:
             tests/gateway/test_dashboard_sessions_control.py \
             tests/hermes_cli/test_config.py \
             tests/hermes_cli/test_credential_lifecycle.py \
+            tests/hermes_cli/test_dashboard_admin_endpoints.py \
             tests/hermes_cli/test_notifications_bus.py \
             tests/hermes_cli/test_web_server_messaging_profiles.py \
             tests/hermes_cli/test_web_server_skills_profiles.py \

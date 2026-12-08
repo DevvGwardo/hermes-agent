@@ -613,7 +613,7 @@ def _memory_pending_view(rec: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _require_memory_pending(pending_id: str) -> Dict[str, Any]:
-    from tools import write_approval as wa
+    from approval import write_approval as wa
     rec = wa.get_pending(wa.MEMORY, pending_id) if _PENDING_ID_RE.match(pending_id) else None
     if not rec:
         raise HTTPException(status_code=404, detail=f"No pending memory write with id '{pending_id}'")
@@ -622,7 +622,7 @@ def _require_memory_pending(pending_id: str) -> Dict[str, Any]:
 
 @router.get("/api/memory/pending")
 async def list_memory_pending(profile: Optional[str] = None):
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     def _run():
         return {"pending": [_memory_pending_view(r) for r in wa.list_pending(wa.MEMORY)]}
@@ -633,7 +633,7 @@ async def list_memory_pending(profile: Optional[str] = None):
 @router.post("/api/memory/pending/{pending_id}/approve")
 async def approve_memory_pending(pending_id: str, profile: Optional[str] = None):
     from hermes_cli.write_approval_commands import approve_record
-    from tools import write_approval as wa
+    from approval import write_approval as wa
     from tools.memory_tool import load_on_disk_store
 
     def _run():
@@ -649,7 +649,7 @@ async def approve_memory_pending(pending_id: str, profile: Optional[str] = None)
 
 @router.post("/api/memory/pending/{pending_id}/reject")
 async def reject_memory_pending(pending_id: str, profile: Optional[str] = None):
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     def _run():
         _require_memory_pending(pending_id)
