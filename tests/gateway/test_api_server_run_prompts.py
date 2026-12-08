@@ -19,8 +19,8 @@ _SECRET_VALUE = "sk-demo-VERY-secret-value-123"
 
 
 def resolve_multiple_toolsets(names) -> list[str]:
-    """Union of the real ``toolsets.resolve_toolset`` over a list of toolset names."""
-    from toolsets import resolve_toolset
+    """Union of the real ``tools.toolsets.resolve_toolset`` over a list of toolset names."""
+    from tools.toolsets import resolve_toolset
     tools: list[str] = []
     for name in names:
         tools.extend(resolve_toolset(name))

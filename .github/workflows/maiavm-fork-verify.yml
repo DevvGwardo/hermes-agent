@@ -30,11 +30,11 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --extra messaging
+        run: uv sync --extra messaging --extra mcp
 
       - name: Run fork regression suite
         run: |
-          uv run --with pytest --with pytest-asyncio --extra messaging pytest -q \
+          uv run --with pytest --with pytest-asyncio --extra messaging --extra mcp pytest -q \
             tests/test_hermes_constants.py \
             tests/gateway/test_agent_cache.py \
             tests/gateway/test_api_server.py \
@@ -44,7 +44,13 @@ jobs:
             tests/gateway/test_dashboard_sessions_control.py \
             tests/hermes_cli/test_config.py \
             tests/hermes_cli/test_credential_lifecycle.py \
+            tests/hermes_cli/test_dashboard_admin_endpoints.py \
             tests/hermes_cli/test_notifications_bus.py \
             tests/hermes_cli/test_web_server_messaging_profiles.py \
             tests/hermes_cli/test_web_server_skills_profiles.py \
-            tests/tools/test_ssh_environment.py
+            tests/terminal_backends/test_ssh_environment.py \
+            tests/terminal_backends/test_credential_files.py \
+            tests/terminal_backends/test_file_sync_bounds.py \
+            tests/terminal_backends/test_file_sync_back.py \
+            tests/agent/test_secret_scope.py \
+            tests/tools/mcp/test_mcp_helper_cap.py
