@@ -30,11 +30,11 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --extra messaging
+        run: uv sync --extra messaging --extra mcp
 
       - name: Run fork regression suite
         run: |
-          uv run --with pytest --with pytest-asyncio --extra messaging pytest -q \
+          uv run --with pytest --with pytest-asyncio --extra messaging --extra mcp pytest -q \
             tests/test_hermes_constants.py \
             tests/gateway/test_agent_cache.py \
             tests/gateway/test_api_server.py \
