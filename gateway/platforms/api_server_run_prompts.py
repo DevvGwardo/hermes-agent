@@ -86,7 +86,7 @@ class RunPromptBroker:
         self._emit(f"{kind}.request", {"request_id": request_id, **fields})
         deadline = None if not timeout or timeout <= 0 else time.monotonic() + timeout
         try:
-            from tools.environments.base import touch_activity_if_due
+            from terminal_backends.environment import touch_activity_if_due
         except Exception:  # pragma: no cover - optional
             touch_activity_if_due = None
         activity = {"last_touch": time.monotonic(), "start": time.monotonic()}

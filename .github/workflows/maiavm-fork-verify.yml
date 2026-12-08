@@ -47,4 +47,8 @@ jobs:
             tests/hermes_cli/test_notifications_bus.py \
             tests/hermes_cli/test_web_server_messaging_profiles.py \
             tests/hermes_cli/test_web_server_skills_profiles.py \
-            tests/tools/test_ssh_environment.py
+            tests/terminal_backends/test_ssh_environment.py \
+            tests/terminal_backends/test_credential_files.py \
+            tests/terminal_backends/test_file_sync_bounds.py \
+            tests/terminal_backends/test_file_sync_back.py \
+            tests/agent/test_secret_scope.py
