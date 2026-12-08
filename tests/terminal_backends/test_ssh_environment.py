@@ -418,6 +418,18 @@ class TestRemoteKillOnTimeout:
     it for cleanup, and the local client is always killed — not the retired protocol.
     """
 
+    @pytest.fixture(autouse=True)
+    def _mock_connection(self, monkeypatch):
+        # _run_bash resolves the remote temp dir over ssh before spawning; mock the
+        # connection probes the way TestBuildSSHCommand does.
+        monkeypatch.setattr("terminal_backends.ssh.subprocess.run",
+                            lambda *a, **k: subprocess.CompletedProcess([], 0))
+        monkeypatch.setattr("terminal_backends.ssh.subprocess.Popen",
+                            lambda *a, **k: MagicMock(stdout=iter([]),
+                                                      stderr=iter([]),
+                                                      stdin=MagicMock()))
+        monkeypatch.setattr("terminal_backends.environment.time.sleep", lambda _: None)
+
     def _spawn(self, monkeypatch, env, cmd="sleep 600"):
         captured = {}
 

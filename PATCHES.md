@@ -21,6 +21,7 @@ The same hunks failed every run between 2026-11-28 and 2026-11-30:
 | `hermes_cli/web_server_messaging.py` | fork's `_platform_extra_env_vars` vs upstream's `env_table` threading | same |
 | `agent/command_token_source.py` | fork's profile-pinned LRU vs upstream's suspend-aware clock | upstream the patch (Tier 3) |
 | `tools/mcp_tool_discovery.py` | upstream moved the module to `tools/mcp/discovery.py` | port the helper cap to the new path, adopt the shim |
+| `terminal_backends/credential_files.py`, `file_sync.py`, `ssh.py`, `modal.py` (2026-12-08 sync) | upstream moved `tools/environments/*` + `tools/credential_files.py` to `terminal_backends/*` (generated shims at old paths, some modules unshimmed) and deleted `tools/mcp/lifecycle.py`/`discovery.py` into `runtime.py`/`manager.py` | port fork patches to the new homes (`credential_files` internal-state deny, MCP cap in `runtime.py`); adopt upstream ssh pidfile kill; compose file_sync profile scoping with fork bounded locks — done in the 2026-12-08 sync, see below |
 | `gateway/platforms/api_server.py` | obsolete `include_editorial` comment | drop the comment (upstream has the same code) |
 | `tests/gateway/test_api_server.py` | fork's autospec class vs upstream's moved test | adopt upstream's `tests/gateway/platforms/api_server/test_skills_endpoint.py` and delete the class |
 
@@ -43,13 +44,29 @@ The same hunks failed every run between 2026-11-28 and 2026-11-30:
    Move mid-turn eviction helper into a fork-owned module.
 7. **`gateway/run_agent_cache.py` (+6/−1 → 1 line):**
    Use `getattr(runtime.get("api_key"), "cache_identity", None) or str(...)`.
-8. **`tools/environments/ssh.py` test alias:**
-   Drop `_load_hermes_env_vars = load_hermes_env_vars` (which upstream intentionally removed) and patch `load_hermes_env_vars` directly in tests.
+8. **`terminal_backends/ssh.py` test alias:** DONE in the 2026-12-08 sync — the fork's
+   `_load_hermes_env_vars` alias went away with the upstream ssh adoption; tests patch
+   `load_hermes_env_vars` directly.
 
 ### Tier 3 — Upstreamable general bug fixes (via neutral PRs)
 - `plugins/platforms/email/plugin.yaml` (+4: `EMAIL_IMAP_PORT` in `optional_env`)
 - `tools/code_execution_env.py` (+1/−1: pop `HERMES_TIMEZONE_FROM_CONFIG`)
-- `tools/mcp_tool_lifecycle.py` + `tools/mcp_tool_discovery.py` (`max_live_helpers` cap)
-- `agent/secret_scope.py` + `hermes_cli/config.py` (`.env` line-boundary hardening — brings `hermes_cli/config.py` to 0 diff)
+- `tools/mcp/runtime.py` + `tools/mcp/manager.py` (`max_live_helpers` cap — re-homed in the 2026-12-08 sync when upstream deleted `lifecycle.py`/`discovery.py`; note upstream's `_store.lock` is a plain `Lock`, so the count must not re-take it)
 - `agent/command_token_source.py` (LRU + profile pinning)
-- `tools/environments/ssh.py` (remote process-group kill on timeout) & `tools/environments/file_sync.py` (`sync_back_bounded`)
+- `terminal_backends/file_sync.py` (`sync_back_bounded` + bounded transaction lock)
+- DONE upstream in the 2026-12-08 sync (removed from this list): `.env` line-boundary
+  hardening (`hermes_cli/config.py` now 0-diff via `normalize_env_value_for_write`;
+  fork retains only `split_env_lines` in `agent/secret_scope.py`) and the SSH remote
+  process-group kill (upstream pidfile mechanism in `terminal_backends/remote_common.py`).
+
+### 2026-12-08 sync close-out (6,526 commits, upstream `1e1de36c`)
+
+Merged upstream `main` into `maiavm` in one rolling-style merge (14 files / 22 hunks).
+Patch surface vs upstream afterwards: 94 files. Superseded-and-dropped fork code:
+ssh token kill + `watch_cwd_marker` (`environment.py`/`environment_output.py` back to
+0-diff), `strip_env_line_breaks`, `_strip_inline_comment` (deleted upstream).
+Ported: credential-files internal-state deny → `terminal_backends/credential_files.py`;
+MCP helper cap → `tools/mcp/runtime.py` (count without re-taking `_store.lock`);
+file_sync bounded locks composed under upstream profile-owner scoping.
+`maiavm-fork-verify.yml` paths follow the `terminal_backends` move
+(`tests/terminal_backends/test_{ssh_environment,credential_files,file_sync_bounds,file_sync_back}.py`).

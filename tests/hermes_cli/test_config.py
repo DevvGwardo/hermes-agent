@@ -1373,7 +1373,12 @@ class TestEnvWriteDenylist:
             "git_config_parameters", "ld_preload",
         ],
     )
-    def test_non_exec_near_misses_still_writable(self, allowed_key):
+    def test_non_exec_near_misses_still_writable(self, allowed_key, monkeypatch):
+        # The lowercase params assert POSIX case semantics (inert there); pin the
+        # policy host to POSIX so the test is host-independent (maiavm fork).
+        import hermes_cli.config as config_mod
+
+        monkeypatch.setattr(config_mod, "_IS_WINDOWS", False)
         save_env_value(allowed_key, "test-value-123")
         env = load_env()
         assert env[allowed_key] == "test-value-123"

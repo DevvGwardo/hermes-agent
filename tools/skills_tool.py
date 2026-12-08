@@ -378,7 +378,7 @@ def skill_setup_status(frontmatter: Dict[str, Any], env_snapshot: Optional[Dict[
     cred_raw = frontmatter.get("required_credential_files", [])
     if isinstance(cred_raw, list) and cred_raw:
         try:
-            from tools.credential_files import missing_credential_files
+            from terminal_backends.credential_files import missing_credential_files
             missing_cred_files = missing_credential_files(cred_raw)
         except Exception:
             logger.debug("Could not check credential files", exc_info=True)

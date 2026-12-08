@@ -340,8 +340,13 @@ class TestHermesInternalStateIsNeverMountable:
                     "pairing/telegram-approved.json", "cron/jobs.json"):
             (home / rel).parent.mkdir(parents=True, exist_ok=True)
             (home / rel).write_text("secret")
-        (home / "innocent.json").symlink_to(home / "state.db")
-        (home / "keys").symlink_to(home / ".hermes")
+        try:
+            (home / "innocent.json").symlink_to(home / "state.db")
+            (home / "keys").symlink_to(home / ".hermes")
+        except OSError:
+            # Windows without symlink privilege (WinError 1314): only the two
+            # symlink-dependent params skip (below); the rest still run.
+            pass
         return home
 
     @pytest.mark.parametrize("rel_path", [
@@ -357,8 +362,12 @@ class TestHermesInternalStateIsNeverMountable:
     ])
     def test_internal_state_is_refused_from_skills_and_config(self, tmp_path, rel_path):
         import hermes_yaml as yaml
-        import tools.credential_files as cf
+        import terminal_backends.credential_files as cf
         home = self._home(tmp_path)
+        if rel_path == "innocent.json" and not (home / "innocent.json").is_symlink():
+            pytest.skip("symlink creation not permitted on this host")
+        if rel_path == "keys/license" and not (home / "keys").is_symlink():
+            pytest.skip("symlink creation not permitted on this host")
         with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
             assert register_credential_files([{"path": rel_path}]) == [rel_path]
             assert get_credential_file_mounts() == []
@@ -371,7 +380,7 @@ class TestHermesInternalStateIsNeverMountable:
     def test_refusal_warns_once_and_skill_token_still_mounts(self, tmp_path, caplog):
         home = self._home(tmp_path)
         with patch.dict(os.environ, {"HERMES_HOME": str(home)}), \
-                caplog.at_level("WARNING", logger="tools.credential_files"):
+                caplog.at_level("WARNING", logger="terminal_backends.credential_files"):
             for _ in range(3):
                 register_credential_files(["config.yaml", "google_token.json",
                                            "google_client_secret.json"])
@@ -614,6 +623,7 @@ class TestToAgentVisiblePathPerBackend:
         from terminal_backends.credential_files import to_agent_visible_cache_path
         assert to_agent_visible_cache_path("/etc/hosts") == "/etc/hosts"
 
+    @pytest.mark.require_symlinks
     def test_symlinked_home_maps_resolved_path(self, tmp_path, monkeypatch):
         """#103147: ``@file:`` expansion resolves the staged path, but the mount roots
         keep HERMES_HOME's symlinked spelling; the resolved path must still map."""

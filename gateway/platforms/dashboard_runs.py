@@ -1120,7 +1120,7 @@ async def _start_run(
     buf._approval_session_key = approval_session_key
 
     def _approval_notify(approval_data: Dict[str, Any]) -> None:
-        """tools.approval callback — runs in the agent worker thread."""
+        """approval.gate callback — runs in the agent worker thread."""
         event = dict(approval_data or {})
         # Redact credentials from the command before it enters the event
         # stream. Reuse the gateway seam; drop the field entirely if the
@@ -1177,24 +1177,14 @@ async def _start_run(
                     return _run_sync_scoped()
 
             def _run_sync_scoped() -> tuple[Dict[str, Any], Dict[str, int]]:
-                from tools.approval import (
+                from approval.gate import (
                     register_gateway_notify,
                     unregister_gateway_notify,
                 )
-
-                # The session-key helpers moved to tools.approval_context
-                # (the tools.approval aliases are deprecated there); older
-                # builds only have the tools.approval names.
-                try:
-                    from tools.approval_context import (
-                        reset_current_session_key,
-                        set_current_session_key,
-                    )
-                except ImportError:
-                    from tools.approval import (  # type: ignore[no-redef]
-                        reset_current_session_key,
-                        set_current_session_key,
-                    )
+                from approval.context import (
+                    reset_current_session_key,
+                    set_current_session_key,
+                )
 
                 approval_token = None
                 secret_reset = None
@@ -1279,7 +1269,7 @@ async def _start_run(
             # executor thread is blocked on an approval Event, unregistering
             # releases those waits immediately (native /v1/runs teardown).
             try:
-                from tools.approval import unregister_gateway_notify
+                from approval.gate import unregister_gateway_notify
 
                 unregister_gateway_notify(approval_session_key)
             except Exception:
@@ -1591,7 +1581,7 @@ async def handle_run_approval(adapter: Any, registry: RunBufferRegistry, request
         or _coerce_request_bool(body.get("resolve_all"), default=False)
     )
     try:
-        from tools.approval import resolve_gateway_approval
+        from approval.gate import resolve_gateway_approval
 
         resolved = resolve_gateway_approval(
             approval_session_key,

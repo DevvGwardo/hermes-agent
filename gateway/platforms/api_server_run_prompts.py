@@ -3,7 +3,7 @@
 A plain OpenAI-compatible client never answers a blocking prompt, so these only exist for a
 run whose client declared support (``X-Hermes-Client-Capabilities: clarify,secret`` header or
 a ``client_capabilities`` body field). The agent thread blocks on a per-run broker entry (like
-approvals block on ``tools.approval``) until ``POST /v1/runs/{id}/secret`` or ``/clarify``
+approvals block on ``approval.gate``) until ``POST /v1/runs/{id}/secret`` or ``/clarify``
 answers, the timeout expires (``<kind>.expire`` event), or the run stops/ends.
 """
 
@@ -129,7 +129,7 @@ class RunPromptBroker:
         """``clarify_tool``'s synchronous callback contract: ``callback(normalized_questions) ->
         {"answers": {qid: raw | None}, "outcome", "notice"?}``. The dashboard wire keeps the
         TUI-bridge shapes: one flat card for a single question, the qid batch card for several."""
-        from tools.clarify_gateway import get_clarify_timeout
+        from approval.clarify_gateway import get_clarify_timeout
         timeout = float(get_clarify_timeout())
 
         def reply_for(answered: bool, entry: _Pending, answers: Dict[str, Any]) -> Dict[str, Any]:

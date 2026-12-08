@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import codecs
 import os
+import re
 import threading
 from collections import OrderedDict
 from contextlib import contextmanager
