@@ -48,7 +48,13 @@ class FakeAgent:
 
     def run_conversation(self, user_message, conversation_history, task_id):
         if self.clarify_callback is not None:
-            self.answers["clarify"] = self.clarify_callback("Which color?", ["red", "blue"])
+            # Current clarify contract: callback(normalized_questions) ->
+            # {"answers": {qid: raw}, "outcome": ...} (tools.clarify_tool).
+            reply = self.clarify_callback([{
+                "qid": "color", "question": "Which color?",
+                "choices": ["red", "blue"], "multi_select": False,
+            }])
+            self.answers["clarify"] = reply["answers"]["color"] if isinstance(reply, dict) else reply
         from tools.skills_tool import _scoped_secret_capture_callback  # type: ignore
 
         cb = _scoped_secret_capture_callback.get()
