@@ -709,12 +709,8 @@ class FileSyncManager:
                 pass
 
     def _apply_staged_file(
-<<<<<<< HEAD
-        self, staged_file: str, remote_path: str, file_mapping: list[tuple[str, str]], upload_only_host_paths: set[str],
-        allowed_roots: list[Path], refused: list[str],
-=======
         self, staged_file: str, remote_path: str, file_mapping: list[SyncEntry], upload_only_host_paths: set[str],
->>>>>>> c8187f2407eb045ad23c726dec4a0610cc61b612
+        allowed_roots: list[Path], refused: list[str],
     ) -> int:
         """Copy one extracted remote file onto the host if it changed since push. Returns 1 if
         applied, 0 if skipped (unchanged, unmapped, an upload-only credential, or outside

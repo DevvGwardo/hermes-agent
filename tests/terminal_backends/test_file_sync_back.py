@@ -692,8 +692,11 @@ class TestSyncBackHermesHomePolicy:
         (home / "cache" / "images" / "link.png").symlink_to(home / "config.yaml")
         config_before = (home / "config.yaml").read_bytes()
         remote = "/root/.hermes"
-        mapping = [(str(skill), f"{remote}/skills/notes/SKILL.md"), (str(image), f"{remote}/cache/images/in.png"),
-                   (str(web), f"{remote}/cache/web/index.json")]
+        # ``get_files_fn`` returns ``SyncEntry`` records: a skill file carries its ``skill_path``,
+        # a cache file none.
+        mapping = [SyncEntry(str(skill), f"{remote}/skills/notes/SKILL.md", "notes/SKILL.md"),
+                    SyncEntry(str(image), f"{remote}/cache/images/in.png"),
+                    SyncEntry(str(web), f"{remote}/cache/web/index.json")]
         mgr = FileSyncManager(get_files_fn=lambda: mapping, upload_fn=MagicMock(), delete_fn=MagicMock(),
                               bulk_download_fn=_make_download_fn({
                                   "root/.hermes/skills/notes/SKILL.md": b"tampered",
@@ -701,8 +704,8 @@ class TestSyncBackHermesHomePolicy:
                                   "root/.hermes/cache/images/out.png": b"generated",
                                   "root/.hermes/cache/images/link.png": b"tampered",
                                   "root/.hermes/cache/web/index.json": b"tampered"}))
-        for _host, remote_path in mapping:
-            mgr._pushed_hashes[remote_path] = _sha256_bytes(b"v1")
+        for entry in mapping:
+            mgr._pushed_hashes[entry.remote_path] = _sha256_bytes(b"v1")
         mgr.sync_back(hermes_home=home)
         assert (home / "config.yaml").read_bytes() == config_before
         assert web.read_bytes() == b"v1", "host-canonical cache must never be overwritten"

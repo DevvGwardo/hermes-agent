@@ -221,20 +221,6 @@ def register_credential_file(relative_path: str, container_base: str = "/root/.h
     resolved = resolve_credential_file(relative_path)
     if resolved is None:
         return False
-<<<<<<< HEAD
-=======
-    if not resolved.is_file():
-        logger.debug("credential_files: skipping %s (not found)", resolved)
-        return False
-    if not _read_guard_allows_mount(relative_path, resolved, get_hermes_home(), _SKILL_REFUSALS):
-        return False
-    # Both spellings: the declared one (a protected name that is a symlink elsewhere is still
-    # protected) and the resolved file the upload reads.
-    if (_is_agent_state(Path(os.path.normpath(relative_path)).parts)
-            or _is_agent_state(resolved.relative_to(get_hermes_home().resolve()).parts)):
-        logger.warning("credential_files: refused %r — Hermes agent state is not a skill credential file", relative_path)
-        return False
->>>>>>> c8187f2407eb045ad23c726dec4a0610cc61b612
 
     container_path = f"{container_base.rstrip('/')}/{relative_path}"
     _get_registered()[container_path] = str(resolved)
@@ -259,6 +245,12 @@ def resolve_credential_file(relative_path: str) -> Optional[Path]:
         logger.debug("credential_files: skipping %s (not found)", resolved)
         return None
     if not _read_guard_allows_mount(relative_path, resolved, get_hermes_home(), _SKILL_REFUSALS):
+        return None
+    # Both spellings: the declared one (a protected name that is a symlink elsewhere is still
+    # protected) and the resolved file the upload reads.
+    if (_is_agent_state(Path(os.path.normpath(relative_path)).parts)
+            or _is_agent_state(resolved.relative_to(get_hermes_home().resolve()).parts)):
+        logger.warning("credential_files: refused %r - Hermes agent state is not a skill credential file", relative_path)
         return None
     return resolved
 

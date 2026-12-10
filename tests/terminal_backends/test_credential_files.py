@@ -944,23 +944,25 @@ class TestSkillDeclaredAgentState:
             assert get_credential_file_mounts() == []
             assert register_credential_files(["creds/plain.json"]) == []
 
-    def test_operator_configured_agent_state_still_mounts(self, tmp_path):
+    # maiavm fork (hermes-deploy#210, #212): Hermes-internal state is never mountable, not even from
+    # operator config and not under another profile's home. Upstream lets these two through.
+    def test_operator_configured_agent_state_stays_refused(self, tmp_path):
         home = tmp_path / ".hermes"
         home.mkdir()
         (home / "config.yaml").write_text("terminal:\n  credential_files:\n    - memories/notes.md\n")
         (home / "memories").mkdir()
         (home / "memories" / "notes.md").write_text("n")
         with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
-            assert [m["container_path"] for m in get_credential_file_mounts()] == [
-                "/root/.hermes/memories/notes.md"]
+            assert get_credential_file_mounts() == []
 
     def test_hyphenated_credential_named_like_a_state_dir_still_mounts(self, tmp_path):
         """Only the SQLite store's ``state.db-*`` sidecars count as state; ``cron-token.json`` is a
-        service credential that merely shares a prefix with ``cron/``."""
+        service credential that merely shares a prefix with ``cron/``. On this fork a file under
+        another profile's home (``profiles/<name>/``) is refused as well."""
         home = tmp_path / ".hermes"
-        allowed = ["cron-token.json", "skills-api-key.json", "logs-x.json", "memories-key",
+        allowed = ["cron-token.json", "skills-api-key.json", "logs-x.json", "memories-key"]
+        refused = ["state.db-wal", "state.db-shm", "profiles/work/state.db-journal",
                    "profiles/work/cron-token.json", "profiles/work/skills-api-key.json"]
-        refused = ["state.db-wal", "state.db-shm", "profiles/work/state.db-journal"]
         for rel in (*allowed, *refused):
             (home / rel).parent.mkdir(parents=True, exist_ok=True)
             (home / rel).write_text(rel)
