@@ -10,6 +10,7 @@ from pathlib import Path
 from hermes_cli.config import get_hermes_home, get_env_path, get_project_root, load_config
 from hermes_cli.credential_presence import pool_holds_credential_for
 from hermes_cli.env_loader import load_hermes_dotenv
+from hermes_cli.profile_env import load_env_file
 from hermes_constants import display_hermes_home
 from hermes_platform.resolver.git import inspect_git
 from agent.skill_utils import is_excluded_skill_path
@@ -25,6 +26,7 @@ def _dotenv_key_names() -> set[str]:
     mismatch (the exact trap behind #48504-style "no web_search" reports: key exported in the shell, absent
     from .env, invisible to the launchd backend).
     """
+<<<<<<< HEAD
     try:
         env_path = get_env_path()
         text = env_path.read_text(encoding="utf-8-sig", errors="ignore")
@@ -43,6 +45,10 @@ def _dotenv_key_names() -> set[str]:
         if name.strip() and value.strip().strip("'\""):  # a bare `KEY=` is effectively unset for the backend
             names.add(name.strip())
     return names
+=======
+    # A bare `KEY=` is effectively unset for the backend.
+    return {name for name, value in load_env_file(get_env_path()).items() if value.strip()}
+>>>>>>> 7e0c21cc20e6498b69ad5e9b7efd98c895cd4b20
 
 
 def _git_output(project_root: Path, *args: str) -> str:

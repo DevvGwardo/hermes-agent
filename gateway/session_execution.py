@@ -240,7 +240,13 @@ class GatewaySessionAgentMixin:
                 cache.pop(ctx.session_key, None)
         if found.reused and agent is not None:
             self._runner._apply_fallback_chain_to_agent(agent, None if locked else runner._refresh_fallback_model())
+<<<<<<< HEAD
         release_evicted_agents(self, found)
+=======
+        self._displaced_agent = found.evicted  # the turn runner's notice dedupe reads it
+        if found.evicted is not None:
+            self._release_evicted_agent(found.evicted)
+>>>>>>> 7e0c21cc20e6498b69ad5e9b7efd98c895cd4b20
         if agent is None:
             from agent.subagents.config import gateway_delegation_inline, gateway_delegation_inline_scope
             # delegation.gateway_mode from this turn's own (profile-scoped) config and the chat's resolved interim
