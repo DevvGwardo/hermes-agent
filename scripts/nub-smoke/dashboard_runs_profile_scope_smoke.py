@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import sys
 import tempfile
 import time
@@ -67,7 +68,10 @@ class FakeAdapter:
         return None
 
     def _create_agent(self, **kwargs):
-        source = CommandTokenSource(f"printf {TOKEN}", "maia")
+        # Portable key_cmd: print the token with this interpreter (``printf`` is
+        # not a cmd.exe builtin, so the old form only worked on POSIX hosts).
+        exe = f'"{sys.executable}"' if os.name == "nt" else shlex.quote(sys.executable)
+        source = CommandTokenSource(f"{exe} -c \"print('{TOKEN}')\"", "maia")
         source()  # runtime resolution may mint while the agent is built
         return FakeAgent(source)
 

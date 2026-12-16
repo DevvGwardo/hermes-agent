@@ -1,6 +1,9 @@
 """Durable ``/v1/runs`` admission, status, events, and control handlers."""
 
+from __future__ import annotations
+
 import asyncio
+import concurrent.futures
 import contextvars
 import functools
 import hashlib
@@ -26,12 +29,22 @@ except ImportError:
     # would reset the already-imported ``web`` to None (500 on POST /v1/runs).
     RequestKey = None  # type: ignore[assignment,misc]
 
+from gateway.platforms import api_server_drain
 from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response, room_run_claims
 from gateway.turn_executor import _UnboundedThreadExecutor
 from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
+from gateway.platforms import api_server_run_prompts as _run_prompts
 from gateway.platforms.api_server_run_prompts import (
     CLIENT_CAPABILITIES_FIELD, CLIENT_CAPABILITIES_HEADER, RunPromptBroker, parse_client_capabilities)
 from persistence import AuthorityRefusal
+
+# Fork-owned prompt brokers/handlers live in api_server_run_prompts.py; these aliases keep
+# the adapter delegates and call sites unchanged (one line each, no duplicated bodies).
+_make_prompt_broker = _run_prompts.make_prompt_broker
+_close_prompt_broker = _run_prompts.close_prompt_broker
+_resolve_run_prompt = _run_prompts.resolve_run_prompt
+_handle_run_secret = _run_prompts.handle_run_secret
+_handle_run_clarify = _run_prompts.handle_run_clarify
 
 
 logger = logging.getLogger("gateway.platforms.api_server")
@@ -42,14 +55,14 @@ logger = logging.getLogger("gateway.platforms.api_server")
 # ``run_in_executor`` keeps running -- so the shutdown close gate cannot rely on it. This
 # module-level count is taken on the submitting thread before ``run_in_executor`` and released
 # in the worker thread's own ``finally``, which also keeps it visible past ``adapters.clear()``.
-_API_WORKER_LOCK = threading.Lock()
+_API_WORKER_LOCK = threading.Condition()  # notified as the count falls (``wait_api_workers_idle``)
 _API_WORKER_LIVE = 0
 # API-server agent turns and cron fires run on their own executor, as Desktop and messaging turns
 # do (``GatewayRunner._get_executor``). asyncio's default pool is ``min(32, cpu_count + 4)`` threads
 # shared with every ``asyncio.to_thread`` SessionDB read in the session handlers, so once live
 # turns filled it each /api/sessions read queued behind a whole turn (#144362). Turn concurrency is
 # bounded where it is refused: ``gateway.api_server.max_concurrent_runs`` (429 past the cap).
-# Created on first use and retired at adapter disconnect (``_close_run_state``), so its parked
+# Created on first use and retired at adapter disconnect (``APIServerAdapter.disconnect``), so its parked
 # threads do not outlive the adapter that used them; the loop's default executor this replaced
 # went away with its loop the same way.
 _API_TURN_EXECUTOR: _UnboundedThreadExecutor | None = None
@@ -86,39 +99,73 @@ def api_worker_live_count() -> int:
         return _API_WORKER_LIVE
 
 
+def wait_api_workers_idle(timeout: float | None = None) -> bool:
+    """Block until no API-server agent turn is inside its executor thread (or ``timeout``); True when idle."""
+    with _API_WORKER_LOCK:
+        return _API_WORKER_LOCK.wait_for(lambda: _API_WORKER_LIVE <= 0, timeout)
+
+
 async def on_turn_executor(fn, /, *args, **kwargs):
     """``asyncio.to_thread`` (context copied the same way) on the API turn executor."""
     call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
     return await asyncio.get_running_loop().run_in_executor(api_turn_executor(), call)
 
 
-def _submit_api_worker(loop, fn):
+class _ReleaseUnlessRun(concurrent.futures.Executor):
+    """Submits to ``executor`` and calls ``release`` when the item's executor future settles without
+    its callable having run: cancelled while queued, or its thread could not be started (a loop-side
+    cold start delivers that on the future). Keyed on the executor future, never the asyncio wrapper:
+    the wrapper can be cancelled while a worker that already took the item is about to run it."""
+
+    def __init__(self, executor, release, ran) -> None:
+        self._executor, self._release, self._ran = executor, release, ran
+
+    def submit(self, fn, /, *args, **kwargs):
+        future = self._executor.submit(fn, *args, **kwargs)
+        future.add_done_callback(lambda _f: None if self._ran() else self._release())
+        return future
+
+
+def _submit_api_worker(loop, fn, *, drain_gate=None):
     """``loop.run_in_executor(api_turn_executor(), fn)`` with the worker-lifetime count held for the submission.
 
     Increment on the submitting (handler) thread so the count is live before the worker can
     exit; decrement in the worker thread's own ``finally`` so handler cancellation cannot drop
-    it early. When submission itself fails (executor shut down, or no thread can be started
-    -> RuntimeError) the worker never runs, so the count is released here instead — a leaked
-    count would make the shutdown close gate skip the SessionDB close for the process lifetime.
+    it early. When the worker never runs, the count is released here instead: submission fails
+    (executor shut down -> RuntimeError), its thread cannot be started, or the item is cancelled
+    before it starts. A leaked count would make the shutdown close gate skip the SessionDB close
+    for the process lifetime. A worker marks its future RUNNING before calling ``_counted``, so
+    the executor future cannot be cancelled once ``ran`` can still turn True.
     """
     global _API_WORKER_LIVE
     with _API_WORKER_LOCK:
         _API_WORKER_LIVE += 1
+    if drain_gate is not None:
+        drain_gate.acquire()
+    ran = []
+
+    def _release():
+        global _API_WORKER_LIVE
+        with _API_WORKER_LOCK:
+            _API_WORKER_LIVE -= 1
+            _API_WORKER_LOCK.notify_all()
+        if drain_gate is not None:
+            drain_gate.release()
 
     def _counted():
+        ran.append(True)
         try:
             return fn()
         finally:
-            global _API_WORKER_LIVE
-            with _API_WORKER_LOCK:
-                _API_WORKER_LIVE -= 1
+            _release()
 
     try:
-        return loop.run_in_executor(api_turn_executor(), _counted)
+        return loop.run_in_executor(_ReleaseUnlessRun(api_turn_executor(), _release, lambda: bool(ran)), _counted)
     except BaseException:
-        with _API_WORKER_LOCK:
-            _API_WORKER_LIVE -= 1
+        _release()
         raise
+
+
 _ROOM_RETENTION_REQUEST_KEY = (
     RequestKey("hermes.room_run_retention_until", float) if RequestKey is not None
     else "hermes.room_run_retention_until")
@@ -305,8 +352,7 @@ def _idempotency_capabilities(self, *, store_type) -> dict[str, Any]:
         "retention_seconds": store_type.RETENTION_SECONDS}
 
 
-def _close_run_state(self) -> None:
-    retire_api_turn_executor()
+def _close_run_idempotency_store(self) -> None:
     try:
         if getattr(self, "_run_idempotency_store", None) is not None:
             self._run_idempotency_store.close()
@@ -543,7 +589,7 @@ async def _resolve_chained_history(self, body: dict, raw_input: Any, *, _openai_
     stored session the chain moved past (``walked_from``), else None."""
     from gateway.platforms.api_server_authority_runs import continued_session
     # Off the loop: a previous_response_id chain reads (and json-decodes) the stored history.
-    history, instructions, chain_root, error = await asyncio.to_thread(
+    history, instructions, chain_root, error = await api_server_drain.drain_gate(self).to_thread(
         _resolve_conversation_history, self, body, raw_input, _openai_error=_openai_error)
     stored_session_id = chain_root
     if error is None:
@@ -838,7 +884,7 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
     # An explicit or chained session owns its routing key and is never rebound to the header.
     _declared_selected = not session_id and bool(gateway_session_key)
     selected_session_id = session_id or (
-        await asyncio.to_thread(self._declared_conversation_session, gateway_session_key)
+        await api_server_drain.drain_gate(self).to_thread(self._declared_conversation_session, gateway_session_key)
         if _declared_selected else None)
     # A client-addressed id from before a compression rotation must adopt the live tip (#98619):
     # history loads from it, the turn writes to it, and a detached delivery row persisted to it
@@ -955,8 +1001,8 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
     # a config with a few stdio servers — even for sessions that never run a worker-routed command. Sessions
     # held by a live transport are never reaped, so with the desktop app open for days those fleets
     # accumulate until the OS refuses new process spawns.
-    from tools.approval import register_gateway_notify, unregister_gateway_notify
-    from tools.approval_context import reset_current_session_key, set_current_session_key
+    from approval.gate import register_gateway_notify, unregister_gateway_notify
+    from approval.context import reset_current_session_key, set_current_session_key
     session_id = run.session_id
     effective_task_id = session_id or run.run_id
     # (token, reset) pairs unwound in the finally block; bound only once each step succeeds.
@@ -966,7 +1012,7 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
             # Contextvars, not process env: concurrent runs must not share identity.
             resets.append((set_current_session_key(run.approval_session_key), reset_current_session_key))
             # chat_id carries the raw session id like _run_agent() does; without it
-            # tools.async_delegation sees no HERMES_SESSION_CHAT_ID and forces delegations sync.
+            # agent.subagents.background sees no HERMES_SESSION_CHAT_ID and forces delegations sync.
             session_tokens = self._bind_api_server_session(
                 chat_id=session_id or "", session_key=run.approval_session_key, session_id=session_id or "",
                 profile=run.request_profile or "",
@@ -1166,7 +1212,8 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
             self._active_run_agents[run_id] = agent
             approval_notify = _make_approval_notify(self, run, _api_server=_api_server)
             result, usage, served_runtime = await _submit_api_worker(
-                loop, lambda: _run_agent_sync(self, run, agent, approval_notify, _api_server=_api_server))
+                loop, lambda: _run_agent_sync(self, run, agent, approval_notify, _api_server=_api_server),
+                drain_gate=api_server_drain.drain_gate(self))
         # Publish request metrics (daily counters + latency) with each completed run (#52323).
         self._record_api_metrics(usage, time.perf_counter() - _run_started_at)
         if not isinstance(result, dict):
@@ -1215,38 +1262,10 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
         _retire_live_run(self, run_id)
 
 
-def _make_prompt_broker(self, run: _RunLaunch) -> RunPromptBroker:
-    """Per-run prompt broker whose events/status land on this run's stream (thread-safe)."""
-    run_id, loop = run.run_id, asyncio.get_running_loop()
-
-    def _emit(name: str, fields: Dict[str, Any]) -> None:
-        with suppress(Exception):
-            loop.call_soon_threadsafe(run.put_event, _run_event(run_id, name, **fields))
-
-    def _set_pending(summary: Optional[Dict[str, Any]]) -> None:
-        status = self._run_statuses.get(run_id)
-        if status is None:
-            return
-        if summary is None:
-            status.pop("pending_input", None)
-        else:
-            self._set_run_status(run_id, status.get("status", "running"),
-                                 last_event=f"{summary['kind']}.request", pending_input=summary)
-
-    broker = self._run_prompt_brokers[run_id] = RunPromptBroker(run.client_capabilities, _emit, _set_pending)
-    return broker
-
-
-def _close_prompt_broker(self, run_id: str) -> None:
-    broker = self._run_prompt_brokers.get(run_id)
-    if broker is not None:
-        broker.close()
-
-
 def _unregister_approval_notify(approval_session_key: Optional[str]) -> None:
     """Best-effort release of a run's approval waiter (no-op without a key)."""
     with suppress(Exception):
-        from tools.approval import unregister_gateway_notify
+        from approval.gate import unregister_gateway_notify
         if approval_session_key:
             unregister_gateway_notify(approval_session_key)
 
@@ -1422,8 +1441,8 @@ async def _handle_run_approval(self, request: web.Request, *, _api_server) -> we
             return _json_error(_openai_error, 'Room approvals require once or deny', status=400)
         return await _respond_authority_run(self, run_id, body, kind='approval', _api_server=_api_server)
     # Normalize before the allow-list check below so aliases ("approve") aren't rejected here; the
-    # alias map lives in tools.approval (lazy import: this module must not pull it in at load time).
-    from tools.approval import canonical_approval_choice
+    # alias map lives in approval.gate (lazy import: this module must not pull it in at load time).
+    from approval.gate import canonical_approval_choice
     choice = canonical_approval_choice(body.get("choice", ""))
     room_scoped = bool(self._room_grant_token(request))
     raw_request_id = body.get("request_id")
@@ -1447,7 +1466,7 @@ async def _handle_run_approval(self, request: web.Request, *, _api_server) -> we
         if failed:
             return _json_error(_openai_error, message, code=code, status=status)
     try:
-        from tools.approval import resolve_gateway_approval
+        from approval.gate import resolve_gateway_approval
         resolved = resolve_gateway_approval(
             approval_session_key, choice, resolve_all=resolve_all, request_id=request_id or None)
     except Exception as exc:
@@ -1461,82 +1480,6 @@ async def _handle_run_approval(self, request: web.Request, *, _api_server) -> we
     return web.json_response({
         "object": "hermes.run.approval_response", "run_id": run_id, "choice": choice, **request_id_field,
         "resolved": resolved})
-
-
-async def _resolve_run_prompt(self, request: "web.Request", kind: str, value_key: str, *, _api_server):
-    """Shared body of POST /v1/runs/{id}/secret and /clarify (API-key auth, owning scope only)."""
-    _openai_error = _api_server._openai_error
-    run_id, _, _, _, err = _load_owned_run(
-        self, request, _api_server=_api_server, permission=None, active_fallback=False)
-    if err is not None:
-        return None, err
-    body, err = await self._read_json_body(request)
-    if err:
-        return None, err
-    request_id = body.get("request_id")
-    raw_value = body.get(value_key, "")
-    if isinstance(raw_value, (list, dict)) and kind == "clarify":
-        raw_value = json.dumps(raw_value, ensure_ascii=False)  # multi-select array / whole-batch answers
-    question_id = body.get("question_id") or ""
-    broker = self._run_prompt_brokers.get(run_id)
-    for failed, message, code, status in (
-        (not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 256,
-         f"{kind.capitalize()} request_id is required.", f"invalid_{kind}_request", 400),
-        (raw_value is not None and not isinstance(raw_value, str),
-         f"'{value_key}' must be a string.", f"invalid_{kind}_{value_key}", 400),
-        (not isinstance(question_id, str), "'question_id' must be a string.", f"invalid_{kind}_request", 400),
-        (broker is None or kind not in broker.capabilities,
-         f"Run has no active {kind} prompts: {run_id}", f"{kind}_not_active", 409)):
-        if failed:
-            return None, _json_error(_openai_error, message, code=code, status=status)
-    error, remaining = broker.resolve(kind, request_id.strip(), raw_value or "", question_id)
-    if error == "unknown_question":
-        return None, _json_error(
-            _openai_error, f"Unknown question_id: {question_id}", code="invalid_clarify_question", status=400)
-    if error is not None:
-        return None, _json_error(
-            _openai_error, f"Run has no pending {kind} request {request_id}", code=f"{kind}_not_pending", status=409)
-    result: Dict[str, Any] = {"run_id": run_id, "request_id": request_id.strip()}
-    if kind == "secret":
-        result["skipped"] = not raw_value
-    if remaining is not None:
-        result.update(question_id=question_id, remaining=remaining)
-    return result, None
-
-
-async def _handle_run_secret(self, request: "web.Request", *, _api_server) -> "web.Response":
-    """POST /v1/runs/{run_id}/secret — answer a ``secret.request`` ({request_id, value}; empty = skip)."""
-    result, err = await _resolve_run_prompt(self, request, "secret", "value", _api_server=_api_server)
-    if err is not None:
-        return err
-    # The value itself never leaves the handler: not echoed, logged, or evented.
-    _mark_run_event(self, result["run_id"], "secret.responded",
-                    request_id=result["request_id"], skipped=result["skipped"])
-    return web.json_response({"object": "hermes.run.secret_response", **result})
-
-
-async def _handle_run_clarify(self, request: "web.Request", *, _api_server) -> "web.Response":
-    """POST /v1/runs/{run_id}/clarify — answer a ``clarify.request`` ({request_id, answer, question_id?}).
-
-    Authority runs (a canonical session turn another surface owns) answer through the durable
-    admission; a plain API run answers through this run's own prompt broker."""
-    from gateway.platforms.api_server_authority_runs import run_admission
-    if run_admission(self, request.match_info.get("run_id", "")) is not None:
-        run_id, _, _, _, err = _load_owned_run(
-            self, request, _api_server=_api_server, permission="approve", active_fallback=False)
-        if err is not None:
-            return err
-        body, err = await self._read_json_body(request)
-        if err is not None:
-            return err
-        return await _respond_authority_run(self, run_id, body, kind="clarify", _api_server=_api_server)
-    result, err = await _resolve_run_prompt(self, request, "clarify", "answer", _api_server=_api_server)
-    if err is not None:
-        return err
-    _mark_run_event(self, result["run_id"], "clarify.responded",
-                    **{k: v for k, v in result.items() if k != "run_id"})
-    return web.json_response({"object": "hermes.run.clarify_response", **result})
-
 
 
 async def _respond_authority_run(self, run_id, body, *, kind, _api_server):
@@ -1584,10 +1527,10 @@ async def _handle_steer_run(self, request: web.Request, *, _api_server) -> web.R
         authority, row = owned
         sid, latched = row['target_session_id'], False
         try:
-            with authority.sessions[sid].event_stream.lock:
-                authority.check_approval_generation(sid, row['generation'])
-                # Before the claimed turn adopts its agent the steer is latched for that agent.
-                agent, latched = authority.steer_agent(SessionRef(authority.profile_id, sid), row['generation'], steer_text)
+            # Before the claimed turn adopts its agent the steer is latched for that agent.
+            agent, latched = await authority.with_running_generation_async(
+                sid, row['generation'],
+                lambda: authority.steer_agent(SessionRef(authority.profile_id, sid), row['generation'], steer_text))
         except (KeyError, AuthorityRefusal):
             agent = None
         if not latched and not hasattr(agent, "steer"):

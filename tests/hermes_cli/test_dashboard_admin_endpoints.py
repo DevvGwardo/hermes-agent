@@ -294,7 +294,7 @@ class TestMemoryPendingEndpoints:
 
     @staticmethod
     def _stage(content, target="memory"):
-        from tools import write_approval as wa
+        from approval import write_approval as wa
         return wa.stage_write(
             wa.MEMORY, {"action": "add", "target": target, "content": content, "old_text": None},
             summary=f"add to {target}", origin="foreground")["id"]
@@ -311,7 +311,7 @@ class TestMemoryPendingEndpoints:
 
     def test_approve_applies_and_clears(self):
         from hermes_constants import get_hermes_home
-        from tools import write_approval as wa
+        from approval import write_approval as wa
 
         pid = self._stage("the deploy host is vm-7")
         r = self.client.post(f"/api/memory/pending/{pid}/approve")
@@ -322,7 +322,7 @@ class TestMemoryPendingEndpoints:
 
     def test_reject_discards_without_writing(self):
         from hermes_constants import get_hermes_home
-        from tools import write_approval as wa
+        from approval import write_approval as wa
 
         pid = self._stage("do not keep this")
         r = self.client.post(f"/api/memory/pending/{pid}/reject")
@@ -339,7 +339,7 @@ class TestMemoryPendingEndpoints:
     def test_profile_scoped(self, monkeypatch):
         from hermes_constants import get_hermes_home
         from hermes_cli import profiles
-        from tools import write_approval as wa
+        from approval import write_approval as wa
 
         default_home = get_hermes_home()
         profiles_root = default_home / "profiles"
@@ -1140,6 +1140,9 @@ def test_spawn_hermes_action_scrubs_gateway_loop_guard_env(monkeypatch, tmp_path
     class _FakeProc:
         pid = 1234
 
+        def wait(self, timeout=None):  # the spawn helper hands the child to a reaper thread
+            return 0
+
     def _fake_popen(cmd, **kwargs):
         captured["env"] = kwargs.get("env")
         return _FakeProc()
@@ -1177,6 +1180,9 @@ def test_spawn_hermes_action_retries_without_breakaway_when_job_denies(monkeypat
 
     class _FakeProc:
         pid = 4321
+
+        def wait(self, timeout=None):  # the spawn helper hands the child to a reaper thread
+            return 0
 
     def _fake_popen(cmd, **kwargs):
         flags_seen.append(kwargs.get("creationflags"))
@@ -1288,6 +1294,9 @@ def test_named_profile_action_isolates_parent_env_and_loads_target_env(monkeypat
 
     class _FakeProc:
         pid = 4321
+
+        def wait(self, timeout=None):  # the spawn helper hands the child to a reaper thread
+            return 0
 
     def _fake_popen(cmd, **kwargs):
         captured["cmd"] = cmd

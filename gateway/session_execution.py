@@ -8,7 +8,6 @@ import logging
 import queue
 import re
 import threading
-import time
 from contextlib import suppress
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -19,8 +18,11 @@ from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.session_api_turn import api_runtime_locked
+from gateway.session_execution_fork import classify_evicted_agent, release_evicted_agents
 from gateway.turn_context import TurnContext
+from gateway.user_device_bridge import turn_device
 from hermes_cli.config import cfg_get
+from tools.user_device.descriptor import device_fingerprint, user_device_build_scope
 from utils import is_truthy_value
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
@@ -38,7 +40,6 @@ class GatewaySessionAgentMixin:
         agent: Any = None
         reused: bool = False
         evicted: Any = None  # agent evicted under the lock; released off-lock on a daemon thread
-        evicted_running: Any = None  # evicted while mid-turn; released once that turn ends
 
     def _skip_context_files(self, platform_key) -> bool:
         """gateway.platforms.<plat>.skip_context_files: messaging platforms may opt out of
@@ -110,11 +111,7 @@ class GatewaySessionAgentMixin:
                 # this entry, so release the displaced agent instead of orphaning its clients.
                 # A mid-turn agent is never torn down (same rule as ``_evict_cached_agent``).
                 logger.info("Agent cache invalidated for session %s: config signature changed", ctx.session_key)
-                evicted = self._pop_cached_agent_for_eviction()
-                if evicted is not None and id(evicted) in self._runner._running_agent_ids():
-                    out.evicted_running = evicted
-                else:
-                    out.evicted = evicted
+                classify_evicted_agent(self, out)
                 return out
             # cached[2] = message_count at cache time (stale when a second process appended rows);
             # cached[3] = the session_id the snapshot was taken for.
@@ -162,29 +159,6 @@ class GatewaySessionAgentMixin:
             inline_fallback=True, session_key=self._ctx.session_key,
         )
 
-    _MIDTURN_RELEASE_POLL_S = 5.0
-    _MIDTURN_RELEASE_MAX_WAIT_S = 3 * 3600.0
-
-    def _release_evicted_agent_when_idle(self, agent) -> None:
-        """A config change replaced an agent that is still mid-turn (the fresh one now owns the cache
-        slot). Never tear it down under a live turn: wait off-thread until it leaves the running set,
-        then soft-release it, instead of leaking its client pool to the GC. Gives up after the cap."""
-        runner = self._runner
-
-        def _wait_then_release(a) -> None:
-            deadline = time.monotonic() + self._MIDTURN_RELEASE_MAX_WAIT_S
-            while id(a) in runner._running_agent_ids():
-                if time.monotonic() >= deadline:
-                    return
-                time.sleep(self._MIDTURN_RELEASE_POLL_S)
-            runner._release_evicted_agent_soft(a)
-
-        with suppress(Exception):
-            runner._spawn_release_thread(
-                _wait_then_release, (agent,), f"agent-midturn-evict-{str(self._ctx.session_key)[:24]}",
-                inline_fallback=False, session_key=self._ctx.session_key,
-            )
-
     def _build_fresh_agent(self, turn_route, platform_key, combined_ephemeral, max_iterations,
                            reasoning_config, pr, skip_context_files):
         from gateway.run import _checkpoint_agent_kwargs
@@ -195,7 +169,7 @@ class GatewaySessionAgentMixin:
         from gateway.session_policy import policy_for_source
         from gateway.session_worker_construct import session_prefill
         policy = policy_for_source(runner, src)
-        return ctx.AIAgent(
+        agent = ctx.AIAgent(
             model=turn_route["model"], **turn_route["runtime"], **_checkpoint_agent_kwargs(ctx.user_config),
             max_iterations=max_iterations, quiet_mode=not bool(policy and policy.verbose), verbose_logging=False,
             enabled_toolsets=ctx.enabled_toolsets, disabled_toolsets=ctx.disabled_toolsets,
@@ -223,6 +197,12 @@ class GatewaySessionAgentMixin:
             # None leaves the agent reading the owner's config, as before.
             run_budget_seconds=policy.run_budget_seconds if policy else None,
         )
+        if policy is not None and policy.credential_ref is not None:
+            from gateway.session_policy import launch_key
+            from persistence.core.errors import AuthorityRefusal
+            with suppress(AuthorityRefusal):  # revoked by restart: the route no longer runs on it
+                agent._launch_api_key = launch_key(active_authority(runner), policy)
+        return agent
 
     def _resolve_turn_agent(self, turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr):
         """Reuse this session's cached AIAgent (frozen system prompt + tool schemas → prompt cache
@@ -230,9 +210,15 @@ class GatewaySessionAgentMixin:
         ctx = self._ctx
         runner = self._runner
         skip_context_files = self._skip_context_files(platform_key)
+        # The session's user computer (gateway/user_device_bridge.py): its tools and prompt block are
+        # built into the agent, so turning it on/off or another device attaching rebuilds it.
+        device = turn_device(self)
+        cache_keys = runner._extract_cache_busting_config(ctx.user_config)
+        if device:
+            cache_keys = {**cache_keys, "user_device.fingerprint": device_fingerprint(device)}
         sig = runner._agent_config_signature(
             turn_route["model"], turn_route["runtime"], ctx.enabled_toolsets, combined_ephemeral,
-            cache_keys=runner._extract_cache_busting_config(ctx.user_config),
+            cache_keys=cache_keys,
             user_id=getattr(ctx.source, "user_id", None),
             user_id_alt=getattr(ctx.source, "user_id_alt", None),
             skip_context_files=skip_context_files,
@@ -254,18 +240,15 @@ class GatewaySessionAgentMixin:
                 cache.pop(ctx.session_key, None)
         if found.reused and agent is not None:
             self._runner._apply_fallback_chain_to_agent(agent, None if locked else runner._refresh_fallback_model())
-        if found.evicted is not None:
-            self._release_evicted_agent(found.evicted)
-        if found.evicted_running is not None:
-            self._release_evicted_agent_when_idle(found.evicted_running)
+        release_evicted_agents(self, found)
         if agent is None:
-            from tools.delegate_tool_config import gateway_delegation_inline, gateway_delegation_inline_scope
+            from agent.subagents.config import gateway_delegation_inline, gateway_delegation_inline_scope
             # delegation.gateway_mode from this turn's own (profile-scoped) config and the chat's resolved interim
             # setting (never muted for a heartbeat turn, which shares the user's session and its cached agent);
             # read once, by the agent's first tool build, then carried by its delegate_task schema and pin.
             inline = gateway_delegation_inline(
                 ctx.user_config, platform_key, interim_enabled=ctx.interim_assistant_messages_enabled)
-            with gateway_delegation_inline_scope(inline):
+            with gateway_delegation_inline_scope(inline), user_device_build_scope(device):
                 agent = self._build_fresh_agent(
                     turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
                     skip_context_files,
@@ -277,4 +260,7 @@ class GatewaySessionAgentMixin:
                     cache[ctx.session_key] = (agent, sig, msg_count, ctx.session_id)
                     runner._enforce_agent_cache_cap()
             logger.debug("Created new agent for session %s (sig=%s)", ctx.session_key, sig)
+        # The chat's idle policy (a channel override, else the global key), read every turn: a cached
+        # agent keeps whatever its build saw, and the background idle run reads this value.
+        agent.compression_idle_compact_after_seconds = runner._idle_compact_after_for_source(ctx.source, ctx.user_config)
         return agent, found.reused

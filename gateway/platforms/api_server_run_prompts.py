@@ -3,19 +3,26 @@
 A plain OpenAI-compatible client never answers a blocking prompt, so these only exist for a
 run whose client declared support (``X-Hermes-Client-Capabilities: clarify,secret`` header or
 a ``client_capabilities`` body field). The agent thread blocks on a per-run broker entry (like
-approvals block on ``tools.approval``) until ``POST /v1/runs/{id}/secret`` or ``/clarify``
+approvals block on ``approval.gate``) until ``POST /v1/runs/{id}/secret`` or ``/clarify``
 answers, the timeout expires (``<kind>.expire`` event), or the run stops/ends.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
+
+try:
+    from aiohttp import web
+except ImportError:  # pragma: no cover — gateway always has aiohttp
+    web = None  # type: ignore[assignment]
 
 logger = logging.getLogger("gateway.platforms.api_server")
 
@@ -24,6 +31,9 @@ CLIENT_CAPABILITIES_FIELD = "client_capabilities"
 SUPPORTED_CLIENT_CAPABILITIES = frozenset({"clarify", "secret"})
 # Same budget as the TUI secret.request bridge (tui_gateway/server.py::_block default).
 SECRET_PROMPT_TIMEOUT_S = 300.0
+# Reply persisted when the user never answers before the deadline — the legacy
+# non-response text agent/context_compressor.py matches on.
+TIMEOUT_RESPONSE = "The user did not provide a response"
 
 
 def parse_client_capabilities(header_value: Any, body_value: Any) -> frozenset[str]:
@@ -76,7 +86,7 @@ class RunPromptBroker:
         self._emit(f"{kind}.request", {"request_id": request_id, **fields})
         deadline = None if not timeout or timeout <= 0 else time.monotonic() + timeout
         try:
-            from tools.environments.base import touch_activity_if_due
+            from terminal_backends.environment import touch_activity_if_due
         except Exception:  # pragma: no cover - optional
             touch_activity_if_due = None
         activity = {"last_touch": time.monotonic(), "start": time.monotonic()}
@@ -115,27 +125,41 @@ class RunPromptBroker:
         from hermes_cli.config import save_env_value_secure
         return {**save_env_value_secure(env_var, value), "skipped": False, "message": "ok"}
 
-    def clarify(self, question, choices, multi_select: bool = False, questions=None) -> str:
-        """``clarify_tool`` callback (batch-capable); same wire/answer shapes as the TUI bridge."""
-        from tools.clarify_gateway import get_clarify_timeout
-        from tools.clarify_tool import TIMEOUT_RESPONSE
+    def clarify(self, questions, callback=None) -> Dict[str, Any]:
+        """``clarify_tool``'s synchronous callback contract: ``callback(normalized_questions) ->
+        {"answers": {qid: raw | None}, "outcome", "notice"?}``. The dashboard wire keeps the
+        TUI-bridge shapes: one flat card for a single question, the qid batch card for several."""
+        from approval.clarify_gateway import get_clarify_timeout
         timeout = float(get_clarify_timeout())
-        if questions:
-            wire = [{"qid": e["qid"], "question": e["question"], "choices": e["choices"],
-                     "multi_select": bool(e["multi_select"])} for e in questions]
-            answered, entry = self._ask("clarify", {"questions": wire}, timeout,
-                                        batch_qids=[e["qid"] for e in questions])
-            if entry.answer is not None:  # whole-batch answer (or cancel-all "")
-                return entry.answer
-            result: Dict[str, Any] = {"answers": dict(entry.batch_answers)}
+
+        def reply_for(answered: bool, entry: _Pending, answers: Dict[str, Any]) -> Dict[str, Any]:
             if not answered:
-                result["timed_out"] = True
-            return json.dumps(result, ensure_ascii=False)
-        fields: Dict[str, Any] = {"question": question, "choices": choices}
-        if multi_select:
-            fields["multi_select"] = True
-        answered, entry = self._ask("clarify", fields, timeout)
-        return (entry.answer or "") if answered else TIMEOUT_RESPONSE
+                return {"answers": answers, "outcome": "timed_out", "notice": TIMEOUT_RESPONSE}
+            if entry.answer == "":  # stop/close releases every waiter with ""
+                return {"answers": {}, "outcome": "cancelled"}
+            return {"answers": answers, "outcome": "submitted"}
+
+        if len(questions) == 1:
+            card = questions[0]
+            fields: Dict[str, Any] = {"question": card["question"], "choices": card["choices"]}
+            if card["multi_select"]:
+                fields["multi_select"] = True
+            answered, entry = self._ask("clarify", fields, timeout)
+            return reply_for(answered, entry, {card["qid"]: entry.answer if answered else None})
+
+        wire = [{"qid": e["qid"], "question": e["question"], "choices": e["choices"],
+                 "multi_select": bool(e["multi_select"])} for e in questions]
+        answered, entry = self._ask("clarify", {"questions": wire}, timeout,
+                                    batch_qids=[e["qid"] for e in questions])
+        if answered and entry.answer is not None:
+            # Whole-batch answer: a JSON object of {qid: answer}; cancel-all "" handled in reply_for.
+            try:
+                whole = json.loads(entry.answer)
+            except (TypeError, ValueError):
+                whole = None
+            if isinstance(whole, dict):
+                return {"answers": whole, "outcome": "submitted"}
+        return reply_for(answered, entry, dict(entry.batch_answers or {}))
 
     # -- HTTP side ---------------------------------------------------------------------
 
@@ -168,3 +192,117 @@ class RunPromptBroker:
                 if not entry.event.is_set():
                     entry.answer = ""
                     entry.event.set()
+
+
+# -- api_server_runs delegations --------------------------------------------------------
+# The run handlers/helpers below are fork-owned; api_server_runs.py keeps only
+# one-line aliases so upstream syncs never have to merge their bodies. Cross-module
+# names are imported at call time (api_server_runs imports this module at import time).
+
+
+def make_prompt_broker(self: Any, run: Any) -> RunPromptBroker:
+    """Per-run prompt broker whose events/status land on this run's stream (thread-safe)."""
+    from gateway.platforms.api_server_runs import _run_event
+    run_id, loop = run.run_id, asyncio.get_running_loop()
+
+    def _emit(name: str, fields: Dict[str, Any]) -> None:
+        with suppress(Exception):
+            loop.call_soon_threadsafe(run.put_event, _run_event(run_id, name, **fields))
+
+    def _set_pending(summary: Optional[Dict[str, Any]]) -> None:
+        status = self._run_statuses.get(run_id)
+        if status is None:
+            return
+        if summary is None:
+            status.pop("pending_input", None)
+        else:
+            self._set_run_status(run_id, status.get("status", "running"),
+                                 last_event=f"{summary['kind']}.request", pending_input=summary)
+
+    broker = self._run_prompt_brokers[run_id] = RunPromptBroker(run.client_capabilities, _emit, _set_pending)
+    return broker
+
+
+def close_prompt_broker(self: Any, run_id: str) -> None:
+    broker = self._run_prompt_brokers.get(run_id)
+    if broker is not None:
+        broker.close()
+
+
+async def resolve_run_prompt(self: Any, request: Any, kind: str, value_key: str, *, _api_server: Any):
+    """Shared body of POST /v1/runs/{id}/secret and /clarify (API-key auth, owning scope only)."""
+    from gateway.platforms.api_server_runs import _load_owned_run
+    from gateway.platforms.api_server_room_grants import _json_error
+    _openai_error = _api_server._openai_error
+    run_id, _, _, _, err = _load_owned_run(
+        self, request, _api_server=_api_server, permission=None, active_fallback=False)
+    if err is not None:
+        return None, err
+    body, err = await self._read_json_body(request)
+    if err:
+        return None, err
+    request_id = body.get("request_id")
+    raw_value = body.get(value_key, "")
+    if isinstance(raw_value, (list, dict)) and kind == "clarify":
+        raw_value = json.dumps(raw_value, ensure_ascii=False)  # multi-select array / whole-batch answers
+    question_id = body.get("question_id") or ""
+    broker = self._run_prompt_brokers.get(run_id)
+    for failed, message, code, status in (
+        (not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 256,
+         f"{kind.capitalize()} request_id is required.", f"invalid_{kind}_request", 400),
+        (raw_value is not None and not isinstance(raw_value, str),
+         f"'{value_key}' must be a string.", f"invalid_{kind}_{value_key}", 400),
+        (not isinstance(question_id, str), "'question_id' must be a string.", f"invalid_{kind}_request", 400),
+        (broker is None or kind not in broker.capabilities,
+         f"Run has no active {kind} prompts: {run_id}", f"{kind}_not_active", 409)):
+        if failed:
+            return None, _json_error(_openai_error, message, code=code, status=status)
+    error, remaining = broker.resolve(kind, request_id.strip(), raw_value or "", question_id)
+    if error == "unknown_question":
+        return None, _json_error(
+            _openai_error, f"Unknown question_id: {question_id}", code="invalid_clarify_question", status=400)
+    if error is not None:
+        return None, _json_error(
+            _openai_error, f"Run has no pending {kind} request {request_id}", code=f"{kind}_not_pending", status=409)
+    result: Dict[str, Any] = {"run_id": run_id, "request_id": request_id.strip()}
+    if kind == "secret":
+        result["skipped"] = not raw_value
+    if remaining is not None:
+        result.update(question_id=question_id, remaining=remaining)
+    return result, None
+
+
+async def handle_run_secret(self: Any, request: Any, *, _api_server: Any) -> Any:
+    """POST /v1/runs/{run_id}/secret — answer a ``secret.request`` ({request_id, value}; empty = skip)."""
+    from gateway.platforms.api_server_runs import _mark_run_event
+    result, err = await resolve_run_prompt(self, request, "secret", "value", _api_server=_api_server)
+    if err is not None:
+        return err
+    # The value itself never leaves the handler: not echoed, logged, or evented.
+    _mark_run_event(self, result["run_id"], "secret.responded",
+                    request_id=result["request_id"], skipped=result["skipped"])
+    return web.json_response({"object": "hermes.run.secret_response", **result})
+
+
+async def handle_run_clarify(self: Any, request: Any, *, _api_server: Any) -> Any:
+    """POST /v1/runs/{run_id}/clarify — answer a ``clarify.request`` ({request_id, answer, question_id?}).
+
+    Authority runs (a canonical session turn another surface owns) answer through the durable
+    admission; a plain API run answers through this run's own prompt broker."""
+    from gateway.platforms.api_server_authority_runs import run_admission
+    from gateway.platforms.api_server_runs import _load_owned_run, _mark_run_event, _respond_authority_run
+    if run_admission(self, request.match_info.get("run_id", "")) is not None:
+        run_id, _, _, _, err = _load_owned_run(
+            self, request, _api_server=_api_server, permission="approve", active_fallback=False)
+        if err is not None:
+            return err
+        body, err = await self._read_json_body(request)
+        if err is not None:
+            return err
+        return await _respond_authority_run(self, run_id, body, kind="clarify", _api_server=_api_server)
+    result, err = await resolve_run_prompt(self, request, "clarify", "answer", _api_server=_api_server)
+    if err is not None:
+        return err
+    _mark_run_event(self, result["run_id"], "clarify.responded",
+                    **{k: v for k, v in result.items() if k != "run_id"})
+    return web.json_response({"object": "hermes.run.clarify_response", **result})
