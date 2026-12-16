@@ -127,3 +127,105 @@ def test_keys_that_redact_to_the_same_mask_keep_every_entry():
 
     assert sorted(out.values()) == ["one", "two"]
     assert first not in str(out) and second not in str(out)
+
+
+def _fake_vault_hex(ch: str) -> str:
+    return ch * 64
+
+
+class TestVaultUnsealKeyRedaction:
+    def test_vault_unseal_key_redacted_in_md_and_jsonl_exports(self):
+        """Labelled Vault unseal/recovery/root-token secrets in prose, title, and
+        structured fields must be masked in both Markdown and JSONL exports (#170947)."""
+        import json
+
+        from hermes_cli.session_export_md import (
+            redact_session_data,
+            render_session_markdown,
+        )
+
+        unseal_prose = _fake_vault_hex("a")
+        unseal_numbered = _fake_vault_hex("b")
+        unseal_yaml = _fake_vault_hex("c")
+        unseal_json = _fake_vault_hex("d")
+        recovery_prose = _fake_vault_hex("e")
+        root_token_prose = _fake_vault_hex("f")
+
+        session = {
+            "id": "s-vault",
+            "title": f"Vault unseal key: {unseal_prose}",
+            "cwd": "/tmp/x",
+            "message_count": 3,
+            "started_at": 1710000000,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": (
+                        f"Here is the Vault unseal key: {unseal_prose} for init.\n"
+                        f"Unseal Key 1: {unseal_numbered}\n"
+                        f"Vault recovery key: {recovery_prose}\n"
+                        f"Vault root token: {root_token_prose}"
+                    ),
+                },
+                {
+                    "role": "tool",
+                    "content": (
+                        f"unseal_key: {unseal_yaml}\n"
+                        + json.dumps({"unseal_key": unseal_json})
+                    ),
+                },
+            ],
+        }
+
+        redacted = redact_session_data(session)
+        md = render_session_markdown(redacted, fmt="md")
+        jsonl_line = json.dumps(redacted)
+
+        for secret in (
+            unseal_prose,
+            unseal_numbered,
+            unseal_yaml,
+            unseal_json,
+            recovery_prose,
+            root_token_prose,
+        ):
+            assert secret not in redacted["title"]
+            assert secret not in md
+            assert secret not in jsonl_line
+
+    def test_non_secret_sha256_digest_preserved_on_redacted_export(self):
+        """Unrelated 64-char hex digests (SHA-256, commit hashes) must not be
+        masked when redacting Vault unseal keys (#170947)."""
+        import json
+
+        from hermes_cli.session_export_md import (
+            redact_session_data,
+            render_session_markdown,
+        )
+
+        digest = "0123456789abcdef" * 4
+        session = {
+            "id": "s-sha",
+            "title": f"Verify artifact sha256: {digest}",
+            "cwd": "/tmp/x",
+            "message_count": 1,
+            "started_at": 1710000000,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": (
+                        f"sha256: {digest}\n"
+                        f"SHA-256 checksum: {digest}\n"
+                        f"commit {digest}"
+                    ),
+                },
+            ],
+        }
+
+        redacted = redact_session_data(session)
+        md = render_session_markdown(redacted, fmt="md")
+        jsonl_line = json.dumps(redacted)
+
+        assert digest in redacted["title"]
+        assert md.count(digest) >= 4
+        assert digest in jsonl_line

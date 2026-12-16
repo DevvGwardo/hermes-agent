@@ -23,6 +23,7 @@ from agent.redact_control_split import mask_control_split_tokens, mask_prefix_ma
 from agent.redact_db_url import _DSN_PW_PLACEHOLDER_RE, _is_userinfo_placeholder, redact_db_url_query_passwords
 from agent.redact_discord import _redact_discord_tokens
 from agent.redaction.field_dumps import _YAML_CFG_NAMES, redact_labelled_fields
+from agent.redaction.vault_labels import redact_labelled_vault_secrets
 from agent.redact_credential_stores import (
     _LINE_NUMBER_GUTTER, _SECRET_CFG_NAMES, aws_credential_process_keys, outside_spans,
     may_have_assignment_key, redact_credential_store_lines,
@@ -508,7 +509,7 @@ def _should_redact_assignment(key: str, value: str, *, check_keyword: bool) -> b
 # The bare word ``key`` stays out: it names cache keys and model limits. A qualifier
 # word has to sit in front of it, which is what the alternation spells out.
 _KEY_QUALIFIED_NAME = (
-    r"[\w.\-]*(?:secret|private|signing|encryption|encrypt|master|hmac|symmetric|access)"
+    r"[\w.\-]*(?:secret|private|signing|encryption|encrypt|master|hmac|symmetric|access|unseal|recovery)"
     r"[_.\-]?(?:key|Key|KEY)"
 )
 _JSON_KEY_NAMES = (
@@ -1081,7 +1082,7 @@ _CONFIG_PLACEHOLDER_VALUE_RE = re.compile(
     re.IGNORECASE)
 _KEY_SECRET_QUALIFIERS = frozenset({
     "secret", "private", "signing", "encryption", "encrypt", "master", "hmac",
-    "symmetric", "access",
+    "symmetric", "access", "unseal", "recovery",
 })
 
 
@@ -1577,6 +1578,8 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
     # Labelled field dumps (``field password: TYPE = "v"``) are script output, so not code_file-gated (#157615).
     text = redact_labelled_fields(text, _mask_token_nonreusable if file_read else _mask_token,
                                   _key_has_secret_keyword, _has_password_keyword, _should_redact_assignment)
+    text = redact_labelled_vault_secrets(text, _mask_token_nonreusable if file_read else _mask_token,
+                                         _looks_like_opaque_credential, is_reference_value)
 
     if force and "=" in text and ":" in text:  # _BASIC_PAIR_ASSIGN_RE needs a literal colon
         # ``NAME=user:pass`` under an innocuous name (#125664): shape-only, so force-only — every
