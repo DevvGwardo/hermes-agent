@@ -32,6 +32,7 @@ import {
   waitForManagedUpdateOperations
 } from './managed-ssh-update'
 import { createBootstrapCoordinator } from './ssh-bootstrap-coordinator'
+import { decodePowerShellCommand } from './windows-remote-lifecycle'
 
 const CORRELATION = '12345678-1234-4678-9234-567812345678'
 const exec = promisify(execCallback)
@@ -429,7 +430,7 @@ test('Windows managed launcher starts a hidden child and leaves exit 75 to the e
     CORRELATION
   )
 
-  const outer = Buffer.from(command.split(' ').at(-1) || '', 'base64').toString('utf16le')
+  const outer = decodePowerShellCommand(command)
   const wrapperBase64 = outer.match(/"-EncodedCommand",'([^']+)'/)?.[1]
 
   assert.match(outer, /Start-Process/)
@@ -447,6 +448,49 @@ test('Windows managed launcher starts a hidden child and leaves exit 75 to the e
   assert.match(wrapper, new RegExp(`update_launch_intent\\.${CORRELATION}`))
   assert.ok(wrapper.indexOf('update_launch_intent') < wrapper.indexOf('update --yes'))
   assert.match(outer, /launcher intent timed out/)
+})
+
+test('Windows managed update observation command stays under cmd.exe 8191-char limit and decodes intact', () => {
+  const command = buildRemoteUpdateObservationCommand(
+    {
+      ssh: { exec: async () => '' },
+      platform: 'Windows',
+      hermesPath: 'C:\\Hermes\\hermes.exe',
+      hermesHome: 'C:\\Users\\alice\\.hermes',
+      pythonPath: 'C:\\Hermes\\python.exe'
+    },
+    CORRELATION
+  )
+
+  assert.ok(
+    command.length < 8191,
+    `expected compressed observation command under cmd.exe 8191-char limit, got ${command.length}`
+  )
+  const decoded = decodePowerShellCommand(command)
+  assert.match(decoded, /C:\\Hermes\\python\.exe/)
+  assert.match(decoded, /marker_verdict/)
+  assert.match(decoded, new RegExp(CORRELATION))
+})
+
+test('Windows managed update launch command stays under cmd.exe 8191-char limit and decodes intact', () => {
+  const command = buildWindowsManagedUpdateLaunch(
+    {
+      ssh: { exec: async () => '' },
+      platform: 'Windows',
+      hermesPath: 'C:\\Hermes\\hermes.exe',
+      hermesHome: 'C:\\Users\\alice\\.hermes',
+      pythonPath: 'C:\\Hermes\\python.exe'
+    },
+    CORRELATION
+  )
+
+  assert.ok(
+    command.length < 8191,
+    `expected compressed launch command under cmd.exe 8191-char limit, got ${command.length}`
+  )
+  const decoded = decodePowerShellCommand(command)
+  assert.match(decoded, /Start-Process/)
+  assert.match(decoded, new RegExp(`update_launch_intent\\.${CORRELATION}`))
 })
 
 test('remote observation rejects a receipt for another correlation', () => {
