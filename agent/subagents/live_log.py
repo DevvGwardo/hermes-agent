@@ -114,8 +114,8 @@ class LiveTranscriptWriter:
                 "(append-only; streams while the subagent runs — tail -f me)\n"
                 + "=" * 40 + "\n", encoding="utf-8")
             self.path, self._ok = path, True
-            self.event("user", "kickoff: " + goal_line
-                       + (f" | context: {_one_line(context, _KICKOFF_MAX)}" if context else ""))
+            if context and (ctx_line := _one_line(context, _KICKOFF_MAX)):
+                self.event("user", f"context: {ctx_line}")
 
     def event(self, role: str, text: str) -> None:
         """Append one ``HH:MM:SS role | text`` line. Single choke point: every typed

@@ -215,7 +215,7 @@ def test_parent_copy_honours_opt_out_while_persisted_copies_stay_forced(
     assert SECRET in target.get_nowait()["summary"]
     with closing(sqlite3.connect(store_location(ad._scope()))) as conn:
         row = conn.execute("SELECT event_json,result_json FROM async_delegations").fetchone()
-    assert SECRET not in "".join(row)
+    assert SECRET not in "".join(col or "" for col in row)
 
 
 def test_forced_copies_are_projected_from_complete_output_before_the_parent_budget(
@@ -251,4 +251,4 @@ def test_forced_copies_are_projected_from_complete_output_before_the_parent_budg
     assert body in target.get_nowait()["results"][0]["summary"]
     with closing(sqlite3.connect(store_location(ad._scope()))) as conn:
         row = conn.execute("SELECT event_json,result_json FROM async_delegations").fetchone()
-    assert body[-43:] not in "".join(row) and SECRET not in "".join(row)
+    assert row[1] is None and body[-43:] not in row[0] and SECRET not in row[0]

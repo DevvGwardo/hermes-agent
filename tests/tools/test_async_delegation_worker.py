@@ -75,7 +75,8 @@ def test_worker_completion_claims_refund_and_preserve_terminal_result(tmp_path):
         with pytest.raises(AuthorityRefusal, match='admission_conflict'):
             apply('complete', event=dict(event, summary='overwrite'), result={'summary': 'overwrite'})
         with holder._read_ctx() as conn:
-            row = conn.execute('SELECT result_json,delivery_state FROM async_delegations').fetchone()
-            assert json.loads(row[0]) == {'summary': 'durable'} and row[1] == 'delivered'
+            row = conn.execute('SELECT event_json,result_json,delivery_state FROM async_delegations').fetchone()
+            assert json.loads(row[0])['summary'] == 'durable' and row[1] is None and row[2] == 'delivered'
+        assert apply('read', delegation_id='deleg_owned')['value']['result']['summary'] == 'durable'
     finally:
         db.close()
